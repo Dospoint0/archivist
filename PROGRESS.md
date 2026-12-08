@@ -6,19 +6,19 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | contract in progress | Codex | 1 | Benchmark choices must be measured; see Environment |
+| Model catalog and probe | CAT-1/2 implemented; pure selection and black-box tests in progress | Codex | 1 | No measured production configurations yet |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
-| Audio converter | implementation, hidden tests, and benchmark harness in progress | Codex | 1 | D63 default pending measured comparison |
-| Image and scan converter | injected converter and hidden tests in progress | Codex | 1 | D46, D67 benchmark pending |
+| Audio converter | 18/18 hidden tests passed; review fixes in progress; offline benchmark harness validated | Codex | 2 | D63 default pending CUDA and measured comparison |
+| Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
-| Entity extraction | not started | | | |
-| Summarizer | not started | | | New module (D71) |
+| Entity extraction | injected implementation in progress | Codex | 1 | Source spans and D58 filters; model recall unmeasured |
+| Summarizer | injected implementation in progress | Codex | 1 | New module (D71) |
 | Writers | not started | | | D58 corrections, D60 collisions, D68 note.md.md |
 | Index | not started | | | D49 full txtai |
 | Search | not started | | | |
-| Answer | injected drafting implementation in progress | Codex | 1 | Contract docs/contracts/answer.md |
-| Verify | review fixes in progress | Claude, Codex | 2 | 215/215 against prior contract; regression tests needed for S-30/S-31 |
+| Answer | 47/47 hidden tests pass; review in progress | Codex | 1 | Injected model (no real-model acceptance yet) |
+| Verify | 241/241 hidden tests pass after review fixes | Claude, Codex | 2 | Summary and quote sourcing; follow-up review in progress |
 | CLI | not started | | | |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
@@ -123,7 +123,14 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-84 | Keep the first verified claim as the summary; verify quotes inside single chunks at word boundaries | D38, S-30 and S-31 |
 | P-85–P-88 | Typed extraction spans and date resolution; grounded mentions; source-scoped corrections | D58/D89 and precise citations |
 | P-89–P-90 | Inject a JSON summarizer, keep source ordering explicit and budget by actual tokens | Reuse model contract without file side effects |
+| P-91–P-94 | Typed index documents, contiguous citation-aware chunks, profile-scoped app-data store and txtai fakes | Keep raw evidence, embeddings and persistence independently testable |
+| P-95–P-96 | Hybrid top 20, one-hop expansion capped at 10 additional chunks, stable reranking | Bounded graph work and deterministic closest-note selection |
+| P-97–P-99 | Engine owns one sync writer per vault, processed-source snapshot commit and one grounded retry | Prevent stale data from being reported as synchronized |
 | P-100–P-119 | Catalog role, proof of fit, and lifecycle/setup defaults listed in [catalog contract](docs/contracts/catalog.md#provisional-defaults-for-lead-integration) | Do not treat candidate estimates as benchmark results |
+| P-120 | Check distinct same-citation passages until one is supported; reject clearly multi-sentence claims | No arbitrary first-hit veto or multi-sentence summary |
+| P-121 | Draft attempt carries one exact evidence chunk per claim, extracted from the prompt input | Bind verification to the model's actual citation |
+| P-122–P-124 | Allocate generated pages by stable logical identity before formatting links; use deterministic writer ordering and layouts | Keep links stable through collisions and entity moves |
+| P-125–P-126 | Persist source-scoped corrections against a trusted baseline; keep last good extraction on failure | Preserve user edits and avoid stale or missing provenance |
 
 ## Dependencies
 
@@ -131,7 +138,8 @@ Approved: maturin, PyO3, pytest, Typer, pydantic v2 (D51), Rust walkdir/sha2/ser
 Also in effect: nvidia-ml-py and psutil (D74), PyAV (D81), PyYAML (D94), Pillow (S-1), and jiwer for benchmarks (P-71).
 
 ## Answer log
-- 2026-12-08 14:54: owner accepted all defaults for Q-CAT-1–6, Q-AUD-1–5, Q-PDF-1–3, Q-IMG-1–2, Q-ENT-1–6, Q-WRT-0–9 → recorded as D72–D103. Unblocked: catalog/probe, audio, image, extraction, Summarizer, writers. GPU now visible to lead and Claude workers (Q-ENV-1 closed).
+- 2026-12-08 14:54: owner accepted all defaults for Q-CAT-1–6, Q-AUD-1–5, Q-PDF-1–3, Q-IMG-1–2, Q-ENT-1–6, Q-WRT-0–9 → recorded as D72–D103. Unblocked catalog/probe, audio, image, extraction, Summarizer and writers.
+- 2026-12-08 19:05: owner resumed the autonomous goal and switched all new subagent roles to Codex; the missing Codex-side GPU check passed.
 
 ## Owner sweep (autonomous mode — defaults are in effect now; answer any time)
 
@@ -190,3 +198,5 @@ Each item: proposed default — reason. Work is built on the default; a differen
 - S-30. Default: the opening factual sentence is the first surviving cited claim, not free-standing model output; without a D77-qualified checker, the engine accepts only extractive claim text matching its verified quote — no separate unverified paraphrase.
 - S-31. Default: a quote must match inside one cited passage at word boundaries, with at least three word tokens; normalize paired Markdown formatting, not literal punctuation embedded in identifiers — retrieval order does not prove source adjacency.
 - S-32. Default: keep the D64 official cu124 wheel for release, use compatible pre-existing system CUDA libraries only, and keep preparing benchmark inputs and non-GPU paths without changing system files or adding a proprietary runtime dependency — direct import here currently needs CUDA 12 shared libraries.
+- S-33. Default: accept only a nonblank, single-sentence claim for display; reject clear multi-sentence text, tolerating common abbreviations — the opening claim must satisfy D38/D48.
+- S-34. Default: Verify each generated claim against its exact model-selected chunk and require literal claim/quote/source equality for extractive fallback (apart from trimming) — avoids cited chunks the model never saw and meaning-changing Unicode normalization.
