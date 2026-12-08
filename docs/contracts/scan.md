@@ -73,6 +73,18 @@ text `.md .markdown .txt`; PDF `.pdf`; image `.png .jpg .jpeg .webp .tif .tiff .
 
 **Errors (P-16).** A manifest that isn't valid JSON or has an unknown `version` raises `ManifestError`; a corrupt state file raises `StateError`. A `root` that doesn't exist or isn't a folder raises `ArchivistError`.
 
+## Clarifications, round 2 (P-27 to P-33)
+- **commit_state signature (P-27).** `commit_state(root, paths: Iterable[str] | Mapping[str, str], *, state_path=None, include_hidden=False)`. When given a mapping `{path: hash}` (the hash of the content the sync actually processed), a path whose current content hash differs from the given hash is NOT recorded (its old record, or absence of one, is kept), so the edit shows up as changed/new at the next scan. With a plain iterable, the current content is recorded as before.
+- **Same filter (P-28).** `commit_state` applies the same source rules as `scan` (extensions, hidden/`include_hidden`, `.archivist`, symlinks, generated files). A given path that isn't a source under those rules has its record removed. A malformed path (absolute, `..`, backslash, leading `./`) raises `ArchivistError`.
+- **Empty commit (P-29).** `commit_state(root, [])` creates the state file if it doesn't exist, so an empty or fully synced folder is no longer stale. A corrupt existing state file makes `commit_state` raise `StateError` (it never silently overwrites).
+- **`.archivist` (P-9, revised).** A folder named `.archivist` is excluded at any depth, even with `include_hidden=True`.
+- **Errors and staleness (P-15, revised).** `errors` alone doesn't make `stale` true.
+- **Unicode names (P-30).** A file stored on disk with a decomposed (NFD) name is reported by its NFC path, and `commit_state` and the manifest checks find it by that NFC path.
+- **Marker detection (P-10, revised).** Only `.md` files (extension any case). The file may start with a UTF-8 BOM; lines may end in LF or CRLF; the frontmatter must be closed by a `---` line; the `archivist` key must be top-level (column 0); any value, including empty, counts.
+- **Manifest version (P-31).** `version` must be the integer 1. A string, null, missing key, unknown entry fields or unknown kinds raise `ManifestError`.
+- **Default state path (P-32).** The directory name is the SHA-256 hex of `str(resolved absolute root)` encoded as UTF-8.
+- **Existence for orphan checks (P-33).** "Exists on disk" means any file or folder, source or not.
+
 ## File formats (internal, P-17)
 - Manifest: `{"version": 1, "files": {"<path>": {"kind": "...", "hash": "sha256:...", "sources": ["..."]}}}`, UTF-8 JSON. Writers will extend it later (corrections, D58) with a version bump.
 - State: `{"version": 1, "root": "<abs root>", "files": {"<path>": {"size": int, "mtime_ns": int, "hash": "sha256:..."}}}`. Tests must not build this file by hand; use `commit_state`.

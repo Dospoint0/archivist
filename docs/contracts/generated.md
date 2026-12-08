@@ -1,0 +1,48 @@
+# Generated-file helper — contract
+
+Module: `archivist.generated` (Python; hashing may call `archivist.scan.hash_file`). Shared by converters, Summarizer output and Writers (P-7). Read docs/contracts/common.md and docs/contracts/scan.md (the `Manifest` / `ManifestEntry` API) first.
+SPEC: D8, D11, D14, D15, D20, D54, D55, D58, D59, D60. Provisional items: P-34 to P-41 in PROGRESS.md.
+
+## Functions
+
+```python
+WARNING = "<!-- App-owned file. You may correct it; your corrections are kept, but the app may rewrite other parts. -->"
+
+def render_generated(*, kind: ManifestKind, title: str, body: str, model: str,
+                     generated: datetime, source: str | None = None, source_hash: str | None = None,
+                     extra: Mapping[str, str | tuple[str, ...]] = {}) -> str
+
+def write_generated(root, manifest: Manifest, *, path: str, kind: ManifestKind, title: str, body: str,
+                    model: str, sources: tuple[str, ...] = (), source_hash: str | None = None,
+                    extra: Mapping[str, str | tuple[str, ...]] = {}, generated: datetime | None = None,
+                    overwrite_edited: bool = False) -> str      # returns the actual vault-relative path written
+
+def remove_generated(root, manifest: Manifest, path: str) -> None
+```
+
+## render_generated (P-34)
+Returns the exact file text of common.md's layout:
+1. `---`
+2. `archivist: <kind>`
+3. `source: <source>` and `source_hash: <hash>`, only when given (companions)
+4. `model: <model>`
+5. each `extra` key in the given order: a string as `key: value`; a tuple as `key:` followed by one `  - item` line per item (`key: []` when empty)
+6. `generated: <UTC, YYYY-MM-DDTHH:MM:SSZ>` (a naive datetime is taken as UTC; an aware one is converted)
+7. `---`, then the WARNING line, a blank line, `# <title>`, a blank line, then `body`.
+The result ends with exactly one `\n` (trailing newlines of `body` are normalised; an empty body gives the title line as the last line). LF only.
+
+Scalar values are written plain when that is safe YAML, otherwise as a JSON-style double-quoted string (`json.dumps(value, ensure_ascii=False)`). A value must be quoted if it is empty, has leading or trailing whitespace, contains `: ` or ` #`, starts with any of `` -?:,[]{}#&*!|>'"%@` ``, contains a newline, or looks like a YAML bool/null/number (`true`, `no`, `null`, `~`, `1.5`, …, case-insensitive). The header must parse with a standard YAML parser to the same strings (P-35).
+
+## write_generated
+- **Validation.** `path` must be vault-relative per common.md and end in `.md`; otherwise `ArchivistError`. Nothing is ever written outside `root`.
+- **Choosing the actual name (D60, P-36).** Candidates in order: `path`, then the same folder with one more leading `_` on the file name each time (`_x.md`, `__x.md`, …). Take the first candidate that is either (a) a manifest entry of the same `kind`, or (b) neither in the manifest nor present on disk. A candidate held by a user file (on disk, not in the manifest) or by a manifest entry of a different kind is skipped. Example: `path="notes/Grimble.md.md"` with a user file of that name → `notes/_Grimble.md.md`.
+- **Edited files (D58, P-37).** If the chosen file exists and its hash differs from the manifest hash (the user corrected it), raise `EditedFileError` (subclass of `ArchivistError`, defined in `archivist/errors.py`) unless `overwrite_edited=True`. Reapplying corrections is the caller's job (Writers).
+- **Missing files (D59).** A manifest entry whose file is absent is simply written again.
+- **Writing (P-38).** Render with `render_generated` (`generated` defaults to now, UTC; `source` for `kind="companion"` is the file name of `sources[0]`). Create parent folders if needed. Atomic: temp file in the same folder, then rename. Then `manifest.record(ManifestEntry(path=<actual>, kind=kind, hash=<sha256 of the written bytes>, sources=sources))`. The caller calls `manifest.save()` (P-39).
+- **Unchanged content (P-40).** If the file exists, isn't edited, and the new text equals the existing text apart from the `generated:` line, the file is not rewritten (so `generated` isn't bumped, X-4) and the manifest entry stays as it is.
+
+## remove_generated (P-41)
+Deletes the file at `path` if it exists and removes the manifest entry. If `path` is not in the manifest, raise `ArchivistError` and delete nothing (D8: user files are never touched).
+
+## Libraries
+Python stdlib, pydantic and the existing `archivist.scan`. No YAML library (a YAML parser may be used in tests only if one is already installed; otherwise test the quoting rules by string comparison).

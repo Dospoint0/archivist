@@ -5,9 +5,10 @@ Updated by the lead agent after each module passes.
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
-| Scan and manifest | in progress: tests + implementation | Claude subagent | 1 | Contract docs/contracts/scan.md; P-8..P-17 |
+| Scan and manifest | hidden tests pass 165/165; round 2 (P-27..P-33) in progress; review pending | Claude subagent | 1 | Contract docs/contracts/scan.md |
 | Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
-| PDF text converter | in progress: tests + implementation (provisional) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF pending but cheap |
+| PDF text converter | hidden tests pass 78/78; review in progress | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
+| Generated-file helper (shared, P-7) | in progress: tests + implementation | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
 | Image and scan converter | not started | | | D46, D67 benchmark |
 | Entity extraction | not started | | | |
@@ -58,6 +59,28 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-24 | Python pin expressed as `>=3.12,<3.13`; `.python-version` = 3.12 | D64 |
 | P-25 | Renames reported as deleted + new (SCAN-13) | Simple; hash-based move detection can come later |
 | P-26 | No file watcher in v1; scan at launch (SCAN-14) | D12 user-initiated sync |
+| P-20a | PDF page with no text = marker line alone; one blank line between sections | Consistent layout, one trailing newline |
+| P-22a | "Corrupt" PDF includes a repaired file that then errors while reading pages; xref-only damage converts | Truncated PDFs silently lose text |
+| P-27 | `commit_state` accepts `{path: hash}`; a file whose hash changed since processing is not recorded | Edits during a sync aren't lost |
+| P-28 | `commit_state` applies the scan's source filter and takes `include_hidden`; malformed paths raise | One definition of "source" |
+| P-29 | Empty commit creates the state file; corrupt state makes commit raise StateError | Never silently overwrite |
+| P-9r | `.archivist` folders excluded at any depth | App data is never a note |
+| P-15r | `errors` alone don't make `stale` true | Unreadable files aren't fixed by a sync |
+| P-30 | NFD on-disk names are found by their NFC path | macOS/Linux name forms |
+| P-31 | Manifest `version` must be integer 1; unknown fields/kinds raise ManifestError | Fail loudly |
+| P-32 | State dir = SHA-256 of the resolved root path (UTF-8) | Stable per notes folder |
+| P-33 | Orphan check: a source "exists" if any file or folder is at that path | Simple, filesystem-only |
+| P-34 | Shared renderer: fixed key order, `extra` keys (e.g. aliases) before `generated` | Byte-exact generated files |
+| P-35 | YAML values written plain when safe, else JSON-style double-quoted; no YAML library | Valid YAML without a new dependency |
+| P-36 | D60 collision ladder: reuse a same-kind manifest entry, skip user files and other kinds | Stable names across regenerations |
+| P-37 | Helper refuses to overwrite a user-corrected file (EditedFileError) unless the caller opts in | D58 corrections are reapplied by Writers |
+| P-38 | Atomic write, then manifest record with the written bytes' hash | D15 |
+| P-39 | Caller saves the manifest once per batch | Avoids rewriting the manifest per file |
+| P-40 | Unchanged content isn't rewritten; `generated` not bumped | X-4; no needless sync churn |
+| P-41 | `remove_generated` refuses paths not in the manifest | D8 |
+| P-42 | MuPDF error printing turned off process-wide at import | Library noise must not corrupt CLI/API stdout |
+| P-43 | PDF conversions serialised behind a module lock | PyMuPDF isn't thread-safe |
+| P-44 | ConversionError messages capped at 500 chars; no size/page/time limits yet | Pending Q-PDF-3 |
 
 ## Dependencies
 
@@ -76,9 +99,11 @@ Each has a proposed default; work continues on the default where it's cheap to c
 - **Q-CAT-6 (CAT-12, D17):** "Capable enough" for the model-based support check: enable it for an answer model only if it measurably improves sourcing accuracy on the evaluation set. Default: yes.
 - **Q-PDF-1 (PDF-2):** Page markers in PDF companions are visible headings `## Page 3` (linkable from citations). Default: yes; already being built.
 - **Q-PDF-2 (PDF-3):** Mixed PDFs: decide per page; pages without a text layer go to the scan converter; one companion per PDF. Default: yes; already being built.
+- **Q-PDF-3:** limits for huge or hostile PDFs (file size, page count, time)? A decompression bomb can exhaust memory or hang a conversion. Default: no limits for now; later run conversions in a child process with a timeout if it becomes a problem.
 - **Q-AUD-1 (AUD-2):** Decode audio with PyAV (bundled FFmpeg libraries; faster-whisper already uses it), not a system ffmpeg the user must install. Default: PyAV.
 - **Q-AUD-2 (AUD-3):** Transcript format: one line per segment, `[HH:MM:SS] text`. Alternative: a `## HH:MM:SS` heading every ~30 s (directly linkable). Default: per-segment lines.
 - **Q-AUD-3 (AUD-4):** Transcribe in the spoken language (auto-detected), record `language:` in the header; no translation. Default: yes.
 - **Q-AUD-4 (AUD-5):** No absolute word-error-rate bar; the benchmark winner is chosen per D63 and later model changes must not regress. Default: yes.
 - **Q-AUD-5 (D39, D42):** The audio benchmark needs known-text audio now. Pick the test books now? Default: Alice's Adventures in Wonderland (famous) + The Gold of Fairnilee (obscure, shortest), using their LibriVox recordings (downloaded into a git-ignored fixtures folder).
+- **Q-WRT-0 (Writers, D58):** repairing structure and reapplying corrections requires parsing YAML frontmatter. Approve PyYAML (MIT) as the parser? Default: yes.
 - **Q-ENV-1:** The GPU devices aren't visible inside the agent sandbox (see Environment). Can the sandbox be given access to /dev/nvidia*?

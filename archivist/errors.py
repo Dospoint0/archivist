@@ -15,3 +15,7 @@ class StateError(ArchivistError):
 
 class ConversionError(ArchivistError):
     """A source file could not be converted to text."""
+
+
+class EditedFileError(ArchivistError):
+    """A generated file was corrected by the user and must not be overwritten blindly."""

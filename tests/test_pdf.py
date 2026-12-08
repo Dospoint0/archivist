@@ -234,3 +234,72 @@ def test_converted_text_is_strict_and_frozen():
         ConvertedText(body="x", model=MODEL, pages_without_text=("1",))
     with pytest.raises(pydantic.ValidationError):
         ok.body = "changed"
+
+
+# --- review fixes: silence (P-42), thread safety (P-43), message cap (P-44) ---
+
+
+def bad_files(tmp_path: Path) -> list[Path]:
+    data = make_pdf(tmp_path / "good.pdf", [[LONG1], [LONG2]]).read_bytes()
+    truncated = tmp_path / "truncated.pdf"
+    truncated.write_bytes(data[: len(data) // 2])
+    garbage = tmp_path / "garbage.pdf"
+    garbage.write_bytes(b"%PDF-1.7\n" + bytes(range(256)) * 4)
+    badxref = tmp_path / "badxref.pdf"
+    cut = data.rfind(b"startxref")
+    badxref.write_bytes(data[:cut] + b"startxref\n12\n%%EOF\n")
+    return [truncated, garbage, badxref, tmp_path / "missing.pdf"]
+
+
+def test_conversions_print_nothing(tmp_path, capfd):
+    files = bad_files(tmp_path)
+    capfd.readouterr()
+    for path in files:
+        try:
+            convert_pdf(path)
+        except ConversionError:
+            pass
+    out, err = capfd.readouterr()
+    assert (out, err) == ("", ""), (files, out, err)
+
+
+def test_concurrent_conversions(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    good = make_pdf(tmp_path / "good.pdf", [[LONG1], [LONG2]])
+    expected = convert_pdf(good)
+    truncated = bad_files(tmp_path)[0]
+
+    def run(i: int):
+        path = good if i % 2 == 0 else truncated
+        try:
+            return path, convert_pdf(path)
+        except ConversionError as exc:
+            return path, exc
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(run, range(64)))
+    for path, result in results:
+        if path == good:
+            assert result == expected, (path, expected, result)
+        else:
+            assert isinstance(result, ConversionError), (path, result)
+
+
+def test_warning_text_in_message_is_capped(tmp_path, monkeypatch):
+    from archivist.convert import pdf as pdf_module
+
+    truncated = bad_files(tmp_path)[0]
+    real = pymupdf.TOOLS.mupdf_warnings
+    long_text = "w" * 5000
+
+    def fake_warnings(reset=True):
+        text = real(reset=reset)
+        return long_text if text else text
+
+    monkeypatch.setattr(pdf_module.pymupdf.TOOLS, "mupdf_warnings", fake_warnings)
+    with pytest.raises(ConversionError) as info:
+        convert_pdf(truncated)
+    message = str(info.value)
+    assert "truncated.pdf" in message, message
+    assert "w" * 500 in message and "w" * 501 not in message, len(message)

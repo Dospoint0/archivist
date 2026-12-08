@@ -5,6 +5,7 @@ Reads the PDF only; this module writes no files (P-23).
 
 import os
 import re
+import threading
 import unicodedata
 
 import pymupdf
@@ -20,6 +21,18 @@ MIN_TEXT_CHARS = 20
 _TEXT_FLAGS = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
 
 _BLANK_RUNS = re.compile(r"\n{3,}")
+
+# Longest MuPDF warning text included in a ConversionError message (P-44).
+MAX_WARNING_CHARS = 500
+
+# PyMuPDF is not thread-safe and its warning buffer is process-wide: all PyMuPDF work
+# in this module runs under this lock (P-43).
+_LOCK = threading.Lock()
+
+# MuPDF would print "MuPDF error: ..." lines to stdout; conversions must be silent.
+# Messages still go to the warning buffer read below (P-42). Process-wide setting.
+pymupdf.TOOLS.mupdf_display_errors(False)
+pymupdf.TOOLS.mupdf_display_warnings(False)
 
 
 def convert_pdf(path: str | os.PathLike) -> ConvertedText:
@@ -43,6 +56,13 @@ def convert_pdf(path: str | os.PathLike) -> ConvertedText:
 
 def _extract_pages(name: str) -> list[str]:
     """Return the normalised text of every page, or raise ConversionError."""
+    with _LOCK:
+        raw = _read_pages(name)
+    return [_normalise(text) for text in raw]
+
+
+def _read_pages(name: str) -> list[str]:
+    """Return the raw text of every page; the caller holds _LOCK."""
     try:
         doc = pymupdf.open(name, filetype="pdf")
     except Exception as exc:  # missing, unreadable, empty or non-PDF file
@@ -67,9 +87,10 @@ def _extract_pages(name: str) -> list[str]:
         # A repaired file whose pages then fail to load is damaged (e.g. truncated);
         # its text would be silently incomplete.
         if doc.is_repaired and problems:
+            problems = problems[:MAX_WARNING_CHARS]
             raise ConversionError(f"PDF is corrupt: {name!r}: {problems}")
 
-    return [_normalise(text) for text in raw]
+    return raw
 
 
 def _normalise(text: str) -> str:
