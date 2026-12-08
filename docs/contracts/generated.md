@@ -44,5 +44,14 @@ Scalar values are written plain when that is safe YAML, otherwise as a JSON-styl
 ## remove_generated (P-41)
 Deletes the file at `path` if it exists and removes the manifest entry. If `path` is not in the manifest, raise `ArchivistError` and delete nothing (D8: user files are never touched).
 
+## Clarifications, round 2 (P-35r, P-36r, P-40r, P-49 to P-52)
+- **Quoting (P-35r).** Besides the listed triggers, quote a value that ends in `:`, contains a tab or control character, looks like any YAML 1.1/1.2 scalar that isn't a string (bools incl. `y`/`n`/`on`/`off`, null, ints incl. `0x1F`/`0o17`/`0b1`/`1_000`/`+1`, floats incl. `1e3`/`.inf`/`.nan`, sexagesimal `1:30`, dates and timestamps such as `2026-12-08`), or is `=` or `<<`. Characters YAML can't hold raw are written as `\uXXXX` escapes.
+- **Stable collision names (P-36r).** Before taking any free candidate, scan the whole ladder (`x.md`, `_x.md`, `__x.md`, … up to the first candidate that is neither on disk nor in the manifest) for a manifest entry of the same `kind` (for companions also the same `sources[0]`); if one exists, reuse it, even if an earlier candidate has become free. A name, once assigned, never moves on its own.
+- **Unchanged content (P-40r).** When the file isn't rewritten because only `generated:` would differ, the manifest entry's `sources` are still updated to the new value.
+- **Time (P-49).** Microseconds are truncated, not rounded.
+- **Line endings (P-50).** `\r\n` and lone `\r` in `body` and `extra` values are converted to `\n` (in `extra` scalars a newline forces quoting).
+- **Field rules (P-51).** `kind="companion"` requires non-empty `sources` and a `source_hash`; `source_hash` (and `source`) given for any other kind raises `ArchivistError`. The title is written verbatim.
+- **Paths (P-52).** `remove_generated` validates `path` by the same rules as `write_generated` (ArchivistError). The `.md` extension must be lower-case. A folder at a candidate name counts as taken.
+
 ## Libraries
 Python stdlib, pydantic and the existing `archivist.scan`. No YAML library (a YAML parser may be used in tests only if one is already installed; otherwise test the quoting rules by string comparison).

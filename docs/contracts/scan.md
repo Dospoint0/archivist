@@ -85,6 +85,13 @@ text `.md .markdown .txt`; PDF `.pdf`; image `.png .jpg .jpeg .webp .tif .tiff .
 - **Default state path (P-32).** The directory name is the SHA-256 hex of `str(resolved absolute root)` encoded as UTF-8.
 - **Existence for orphan checks (P-33).** "Exists on disk" means any file or folder, source or not.
 
+## Clarifications, round 3 (P-45 to P-48, from review)
+- **Never leave the notes folder (P-45).** No operation follows a symlink anywhere: `Manifest.save` raises `ManifestError` (and writes nothing) if `<root>/.archivist` exists and is not a real folder (symlink included); manifest checks (orphaned/missing/edited) treat a generated path whose file or any parent folder is a symlink as not present on disk (so not hashed, not read); `source_exists` for orphan checks likewise never traverses a symlinked folder.
+- **Cheap rescans (P-46).** A candidate source whose size and mtime match its state record is classified without opening it. The frontmatter marker check reads at most the first 64 KiB of a `.md` file.
+- **Manifest stat cache (P-47).** Manifest entries in the JSON file may carry optional `size` and `mtime_ns` (internal; not fields of `ManifestEntry`). `Manifest.record` stores the current size/mtime of the file when it exists on disk and its hash equals the entry hash; `scan` then skips re-hashing a generated file whose size and mtime match. Manifests without these fields stay valid (version 1).
+- **Concurrency (P-48).** `commit_state` and `Manifest.save` are serialised within a process (lock). Only one process (the engine, D26) syncs a notes folder at a time; cross-process locking is out of scope.
+- Performance: Unicode (NFC) lookups build one normalised-name map per folder per scan, batched without re-taking the Python lock per name; error-coverage checks use prefix/range lookups. A 100k-file folder must scan in roughly linear time.
+
 ## File formats (internal, P-17)
 - Manifest: `{"version": 1, "files": {"<path>": {"kind": "...", "hash": "sha256:...", "sources": ["..."]}}}`, UTF-8 JSON. Writers will extend it later (corrections, D58) with a version bump.
 - State: `{"version": 1, "root": "<abs root>", "files": {"<path>": {"size": int, "mtime_ns": int, "hash": "sha256:..."}}}`. Tests must not build this file by hand; use `commit_state`.

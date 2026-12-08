@@ -1,0 +1,381 @@
+"""Generated-file helper (docs/contracts/generated.md).
+
+Renders the shared layout of every app-owned Markdown file (YAML header, D58
+warning, title, body; common.md P-5), writes it atomically under the notes
+root with the D60 naming rule, and records it in the manifest (D15, P-7).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import unicodedata
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import get_args
+
+from archivist.errors import ArchivistError, EditedFileError
+from archivist.scan import Manifest, ManifestEntry, ManifestKind, hash_file
+
+__all__ = ["WARNING", "remove_generated", "render_generated", "write_generated"]
+
+WARNING = (
+    "<!-- App-owned file. You may correct it; your corrections are kept, "
+    "but the app may rewrite other parts. -->"
+)
+
+_KINDS: frozenset[str] = frozenset(get_args(ManifestKind))
+_FIXED_KEYS = frozenset({"archivist", "source", "source_hash", "model", "generated"})
+_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+
+# Characters that start a YAML indicator and so cannot begin a plain scalar.
+_INDICATORS = frozenset("-?:,[]{}#&*!|>'\"%@`")
+
+# Plain scalars that a YAML 1.1 or 1.2 parser would not read as a string.
+_SPECIAL_RE = re.compile(
+    r"""(?ix)
+    (?: y|yes|n|no|true|false|on|off            # bool
+      | null|~                                  # null
+      | = | <<                                  # value / merge keys
+      | [-+]?(?:0|[1-9][0-9_]*)                 # decimal int
+      | [-+]?0[0-7_]+ | [-+]?0o[0-7_]+          # octal
+      | [-+]?0b[01_]+ | [-+]?0x[0-9a-f_]+       # binary, hex
+      | [-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?    # sexagesimal
+      | [-+]?(?:[0-9][0-9_]*)?\.[0-9_]*(?:e[-+]?[0-9]+)?    # float
+      | [-+]?[0-9][0-9_]*e[-+]?[0-9]+                       # 1e3
+      | [-+]?\.inf | \.nan
+      | [0-9]{4}-[0-9]{1,2}-[0-9]{1,2}          # date / timestamp
+        (?:(?:t|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?
+           (?:[ \t]*(?:z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)?
+    )
+    """
+)
+
+
+def _yaml_unsafe_char(ch: str) -> bool:
+    """True for characters YAML cannot hold raw in a scalar, or that break lines."""
+    cp = ord(ch)
+    return (
+        cp < 0x20
+        or 0x7F <= cp <= 0x9F
+        or cp in (0x2028, 0x2029, 0xFEFF, 0xFFFE, 0xFFFF)
+        or 0xD800 <= cp <= 0xDFFF
+    )
+
+
+def _needs_quotes(value: str) -> bool:
+    return (
+        value == ""
+        or value != value.strip()
+        or ": " in value
+        or " #" in value
+        or value.endswith(":")
+        or value[0] in _INDICATORS
+        or any(_yaml_unsafe_char(ch) for ch in value)
+        or _SPECIAL_RE.fullmatch(value) is not None
+    )
+
+
+def _quote(value: str) -> str:
+    """JSON-style double-quoted string; YAML-unprintable characters escaped."""
+    text = json.dumps(value, ensure_ascii=False)
+    return "".join(f"\\u{ord(ch):04x}" if _yaml_unsafe_char(ch) else ch for ch in text)
+
+
+def _scalar(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be a str, got {type(value).__name__}")
+    return _quote(value) if _needs_quotes(value) else value
+
+
+def _check_kind(kind: object) -> None:
+    if kind not in _KINDS:
+        raise ArchivistError(f"unknown generated-file kind: {kind!r}")
+
+
+def _timestamp(value: datetime) -> str:
+    if not isinstance(value, datetime):
+        raise TypeError(f"generated must be a datetime, got {type(value).__name__}")
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        value = value.astimezone(UTC)
+    return (
+        f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
+        f"T{value.hour:02d}:{value.minute:02d}:{value.second:02d}Z"
+    )
+
+
+def render_generated(
+    *,
+    kind: ManifestKind,
+    title: str,
+    body: str,
+    model: str,
+    generated: datetime,
+    source: str | None = None,
+    source_hash: str | None = None,
+    extra: Mapping[str, str | tuple[str, ...]] = {},
+) -> str:
+    """The exact text of a generated file (common.md layout, P-34)."""
+    _check_kind(kind)
+    if not isinstance(title, str):
+        raise TypeError(f"title must be a str, got {type(title).__name__}")
+    if not isinstance(body, str):
+        raise TypeError(f"body must be a str, got {type(body).__name__}")
+    if any(ch in title for ch in "\r\n\x85\u2028\u2029"):
+        raise ArchivistError(f"title must be a single line: {title!r}")
+
+    lines = ["---", f"archivist: {kind}"]
+    if source is not None:
+        lines.append(f"source: {_scalar(source, 'source')}")
+    if source_hash is not None:
+        lines.append(f"source_hash: {_scalar(source_hash, 'source_hash')}")
+    lines.append(f"model: {_scalar(model, 'model')}")
+    for key, value in extra.items():
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            raise ArchivistError(f"invalid header key: {key!r}")
+        if key in _FIXED_KEYS or _SPECIAL_RE.fullmatch(key):
+            raise ArchivistError(f"header key not allowed in extra: {key!r}")
+        if isinstance(value, tuple):
+            if not value:
+                lines.append(f"{key}: []")
+            else:
+                lines.append(f"{key}:")
+                lines.extend(f"  - {_scalar(item, key)}" for item in value)
+        elif isinstance(value, str):
+            lines.append(f"{key}: {_scalar(value, key)}")
+        else:
+            raise TypeError(
+                f"extra[{key!r}] must be a str or a tuple of str, got {type(value).__name__}"
+            )
+    lines.append(f"generated: {_timestamp(generated)}")
+    lines += ["---", WARNING, "", f"# {title}"]
+
+    text = body.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    if text:
+        lines += ["", text]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- paths
+
+
+def _check_path(path: object) -> str:
+    """NFC vault-relative `/` path of a generated Markdown file (common.md P-3)."""
+    if not isinstance(path, str):
+        raise TypeError(f"path must be a str, got {type(path).__name__}")
+    path = unicodedata.normalize("NFC", path)
+    parts = path.split("/")
+    if (
+        path == ""
+        or "\0" in path
+        or "\\" in path
+        or path.startswith("/")
+        or any(p in ("", ".", "..") for p in parts)
+    ):
+        raise ArchivistError(f"not a normalised vault-relative path: {path!r}")
+    if ".archivist" in parts:
+        raise ArchivistError(f"generated files may not be written in .archivist/: {path!r}")
+    if not path.endswith(".md") or parts[-1] == ".md":
+        raise ArchivistError(f"generated file name must end in .md: {path!r}")
+    return path
+
+
+def _check_root(root: str | os.PathLike, manifest: Manifest) -> pathlib.Path:
+    if not isinstance(manifest, Manifest):
+        raise TypeError(f"expected Manifest, got {type(manifest).__name__}")
+    root_path = pathlib.Path(os.fsdecode(os.fspath(root)))
+    if not root_path.is_dir():
+        raise ArchivistError(f"notes folder does not exist or is not a folder: {root_path}")
+    root_path = root_path.absolute()
+    if root_path.resolve() != manifest.root.resolve():
+        raise ArchivistError(
+            f"manifest belongs to {manifest.root}, not to the notes folder {root_path}"
+        )
+    return root_path
+
+
+def _check_no_symlinks(root: pathlib.Path, folder_parts: list[str]) -> None:
+    """Refuse to go through a symlinked folder below root (D57, nothing outside root)."""
+    current = root
+    for part in folder_parts:
+        current = current / part
+        if current.is_symlink():
+            raise ArchivistError(f"refusing to follow a symlinked folder: {current}")
+        if not current.exists():
+            return
+
+
+class _Listing:
+    """Names in one folder, matched by NFC (P-30) and by the filesystem itself."""
+
+    def __init__(self, folder: pathlib.Path) -> None:
+        self.folder = folder
+        self._names: dict[str, str] = {}
+        if folder.is_dir():
+            for name in os.listdir(folder):
+                self._names.setdefault(unicodedata.normalize("NFC", name), name)
+
+    def disk_path(self, name: str) -> pathlib.Path:
+        """The on-disk path for NFC `name` (an existing NFD spelling is reused)."""
+        return self.folder / self._names.get(name, name)
+
+    def present(self, name: str) -> bool:
+        return name in self._names or os.path.lexists(self.folder / name)
+
+
+def _without_generated_line(text: str) -> list[str]:
+    """Lines of `text` minus the header's `generated:` line."""
+    lines = text.split("\n")
+    if not lines or lines[0] != "---":
+        return lines
+    for i in range(1, len(lines)):
+        if lines[i] == "---":
+            break
+        if lines[i].startswith("generated:"):
+            return lines[:i] + lines[i + 1 :]
+    return lines
+
+
+def _same_apart_from_generated(file: pathlib.Path, new_text: str) -> bool:
+    try:
+        old_text = file.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return _without_generated_line(old_text) == _without_generated_line(new_text)
+
+
+def _atomic_write(target: pathlib.Path, data: bytes) -> None:
+    """Write `data` to a temp file next to `target`, then rename it over `target`."""
+    while True:
+        tmp = target.parent / f".archivist-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------- write / remove
+
+
+def write_generated(
+    root: str | os.PathLike,
+    manifest: Manifest,
+    *,
+    path: str,
+    kind: ManifestKind,
+    title: str,
+    body: str,
+    model: str,
+    sources: tuple[str, ...] = (),
+    source_hash: str | None = None,
+    extra: Mapping[str, str | tuple[str, ...]] = {},
+    generated: datetime | None = None,
+    overwrite_edited: bool = False,
+) -> str:
+    """Write a generated file and record it; returns the actual vault-relative path."""
+    root_path = _check_root(root, manifest)
+    path = _check_path(path)
+    _check_kind(kind)
+    if not isinstance(sources, tuple):
+        raise TypeError(f"sources must be a tuple, got {type(sources).__name__}")
+
+    source = None
+    if kind == "companion":
+        if not sources:
+            raise ArchivistError("a companion needs its source in sources[0]")
+        source = sources[0].rsplit("/", 1)[-1]
+    text = render_generated(
+        kind=kind,
+        title=title,
+        body=body,
+        model=model,
+        generated=generated if generated is not None else datetime.now(UTC),
+        source=source,
+        source_hash=source_hash,
+        extra=extra,
+    )
+    data = text.encode("utf-8")
+
+    folder_parts = path.split("/")[:-1]
+    name = path.split("/")[-1]
+    _check_no_symlinks(root_path, folder_parts)
+    folder = root_path.joinpath(*folder_parts)
+    if folder.exists() and not folder.is_dir():
+        raise ArchivistError(f"not a folder: {folder}")
+    listing = _Listing(folder)
+
+    # D60 / P-36: first candidate that is ours (same kind) or entirely free.
+    prefix = "/".join(folder_parts) + "/" if folder_parts else ""
+    underscores = 0
+    while True:
+        candidate = "_" * underscores + name
+        actual = prefix + candidate
+        entry = manifest.get(actual)
+        if entry is not None:
+            if entry.kind == kind:
+                break
+        elif not listing.present(candidate):
+            break
+        underscores += 1
+
+    target = listing.disk_path(candidate)
+    new_entry = ManifestEntry(
+        path=actual,
+        kind=kind,
+        hash="sha256:" + hashlib.sha256(data).hexdigest(),
+        sources=sources,
+    )
+
+    if entry is not None and os.path.lexists(target):
+        if target.is_symlink() or not target.is_file():
+            if not overwrite_edited:
+                raise EditedFileError(f"generated file was replaced by the user: {actual}")
+            if target.is_dir():
+                raise ArchivistError(f"a folder is in the way of generated file: {actual}")
+        elif hash_file(target) != entry.hash:
+            if not overwrite_edited:
+                raise EditedFileError(f"generated file was corrected by the user: {actual}")
+        elif _same_apart_from_generated(target, text):
+            return actual  # P-40: unchanged; keep the file and the manifest entry
+
+    folder.mkdir(parents=True, exist_ok=True)
+    _check_no_symlinks(root_path, folder_parts)
+    _atomic_write(target, data)
+    manifest.record(new_entry)
+    return actual
+
+
+def remove_generated(root: str | os.PathLike, manifest: Manifest, path: str) -> None:
+    """Delete a generated file listed in the manifest and drop its entry (P-41)."""
+    root_path = _check_root(root, manifest)
+    if not isinstance(path, str):
+        raise TypeError(f"path must be a str, got {type(path).__name__}")
+    path = unicodedata.normalize("NFC", path)
+    if manifest.get(path) is None:
+        raise ArchivistError(f"not a generated file in the manifest: {path!r}")
+    parts = path.split("/")
+    _check_no_symlinks(root_path, parts[:-1])
+    listing = _Listing(root_path.joinpath(*parts[:-1]))
+    target = listing.disk_path(parts[-1])
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif os.path.lexists(target):
+        raise ArchivistError(f"not a file, left in place: {path!r}")
+    manifest.remove(path)

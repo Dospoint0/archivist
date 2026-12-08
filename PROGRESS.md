@@ -5,10 +5,10 @@ Updated by the lead agent after each module passes.
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
-| Scan and manifest | hidden tests pass 165/165; round 2 (P-27..P-33) in progress; review pending | Claude subagent | 1 | Contract docs/contracts/scan.md |
+| Scan and manifest | hidden tests pass 253/253; reviewed; round 3 fixes (2 symlink safety holes, performance) in progress | Claude subagent | 1 | Contract docs/contracts/scan.md |
 | Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
-| PDF text converter | hidden tests pass 78/78; review in progress | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
-| Generated-file helper (shared, P-7) | in progress: tests + implementation | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
+| PDF text converter | passed 78/78; reviewed; fixes applied (P-42..P-44) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
+| Generated-file helper (shared, P-7) | hidden tests pass 220/220; round 2 in progress | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
 | Image and scan converter | not started | | | D46, D67 benchmark |
 | Entity extraction | not started | | | |
@@ -81,6 +81,14 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-42 | MuPDF error printing turned off process-wide at import | Library noise must not corrupt CLI/API stdout |
 | P-43 | PDF conversions serialised behind a module lock | PyMuPDF isn't thread-safe |
 | P-44 | ConversionError messages capped at 500 chars; no size/page/time limits yet | Pending Q-PDF-3 |
+| P-45 | No scan/manifest operation ever follows a symlink; symlinked `.archivist` makes save fail | Review found writes/reads outside the notes folder (D8) |
+| P-46 | Unchanged sources (size+mtime) aren't opened; marker check reads ≤ 64 KiB | Fast launch scans; no cloud-placeholder downloads |
+| P-47 | Manifest entries cache size/mtime so unchanged generated files aren't re-hashed | D68 doubles file count |
+| P-48 | State/manifest writes serialised in-process; one syncing process per folder | Engine is the single writer (D26) |
+| P-35r | YAML quoting covers every non-string YAML scalar form (dates, hex, y/n, …) | Header must parse back to strings |
+| P-36r | A generated file keeps its collision name once assigned | Stable links (D60) |
+| P-40r | Unchanged writes still update manifest sources | Manifest stays accurate |
+| P-49..P-52 | Time truncated to seconds; CRLF→LF; companion field rules; path validation in remove | Byte-exact, fail-loud helper |
 
 ## Dependencies
 
@@ -107,3 +115,25 @@ Each has a proposed default; work continues on the default where it's cheap to c
 - **Q-AUD-5 (D39, D42):** The audio benchmark needs known-text audio now. Pick the test books now? Default: Alice's Adventures in Wonderland (famous) + The Gold of Fairnilee (obscure, shortest), using their LibriVox recordings (downloaded into a git-ignored fixtures folder).
 - **Q-WRT-0 (Writers, D58):** repairing structure and reapplying corrections requires parsing YAML frontmatter. Approve PyYAML (MIT) as the parser? Default: yes.
 - **Q-ENV-1:** The GPU devices aren't visible inside the agent sandbox (see Environment). Can the sandbox be given access to /dev/nvidia*?
+
+## Questions for the owner — next batches (Image, Entity extraction, Summarizer/Writers)
+
+Provisional under the policy (no answer needed unless you disagree): VLM run directly through llama-cpp-python (IMG-1); scanned-PDF pages rasterised with PyMuPDF, DPI chosen by the D67 benchmark (IMG-4); scanned-PDF companions use the same `## Page N` markers (IMG-3); extraction returns JSON constrained by a llama.cpp schema (ENT-11); long notes split by headings (ENT-10); names stored as written (ENT-12); facts located by verbatim quote, unfound quotes dropped (ENT-8); D68 link-only companions are not extraction inputs (ENT-7); unchanged files not rewritten (WRT-15); Writers in Python first (WRT-16).
+
+- **Q-IMG-1 (IMG-2):** Image companion content: verbatim Markdown transcription of the visible text; if there is no text, a `## Description` section with one short paragraph. Default: yes.
+- **Q-IMG-2 (IMG-5):** HEIC photos (needs pillow-heif, a new dependency)? Default: not in v1.
+- **Q-ENT-1 (ENT-2):** Entity types: open (free-text type; the prompt suggests person, place, organisation, item, event, quest, creature) rather than a fixed list. Default: open.
+- **Q-ENT-2 (ENT-3):** Date of a fact/mention: frontmatter `date`/`created`, else an ISO date in the file name, else the file's modification time; ties ordered by natural-sort path, then position in the note. Default: yes. (Alternative: no dates; order by note name, e.g. session numbers.)
+- **Q-ENT-3 (ENT-4):** One Mention line per distinct extracted fact; a note that only names the entity gets one "mentioned" line. Default: yes. (Alternative: one line per note summarising its facts.)
+- **Q-ENT-4 (ENT-5):** Entities are vault-wide, merged by case-insensitive name plus aliases (extracted + _aliases.md; your edits win); same-name different things are not split automatically (you split them by correction, D58). Default: yes. (Alternative: scope entities per top-level folder, e.g. per campaign.)
+- **Q-ENT-5 (ENT-6, D71):** The entity status line (D19) is a model call; give it to the Summarizer module too (Writers stay model-free). Default: yes.
+- **Q-ENT-6 (ENT-9):** Extraction acceptance: real-model recall ≥ 80% against a hand-labelled entity list from the test books, at temperature 0. Default: yes. (Alternative: relative only, no regression.)
+- **Q-WRT-1 (WRT-1):** Entity page folder: the lowest common folder of all notes that mention it (moves up when mentions spread). Default: yes. (Alternatives: folder of the earliest mention; always the vault root.)
+- **Q-WRT-2 (WRT-2):** Entity page layout: header (+aliases), warning, `# Name`, `**Status:** …`, `Your note: [[…]]` when one exists, `## Mentions` with `- YYYY-MM-DD — fact — [[source#heading]]` lines, oldest first. Default: yes.
+- **Q-WRT-3 (WRT-3, D69):** Links to user notes and sources are wikilinks with heading/page anchors, e.g. `[[session3.md#Tavern|session3 › Tavern]]`; audio citations link to the companion's timestamp. Default: yes.
+- **Q-WRT-4 (WRT-4):** "Your own note" for an entity (D20) = any note whose file name equals the entity's name or an alias (case-insensitive); several → link all. Default: yes.
+- **Q-WRT-5 (WRT-7):** Folder summary layout: 1–3 sentence summary (Summarizer), then a `## Contents` list linking the folder's notes and subfolders. Default: yes. (Alternative: summary only.)
+- **Q-WRT-6 (WRT-9, WRT-11):** `_aliases.md` format: header, a "you may edit this file" comment, `# Aliases`, one line per entity `- Name: alias, alias`; move an alias to reassign it, delete it to un-merge. Default: yes.
+- **Q-WRT-7 (WRT-10, D25):** After you edit `_aliases.md`, the app never rewrites it; newly found aliases appear only on entity pages and `archivist status` lists them for you to add. Default: yes. (Alternative: append new lines at the end of your file.)
+- **Q-WRT-8 (WRT-12):** When a note changes or is deleted, its old Mention lines are removed (pages rebuilt from a fact store in app-data); pages left with no mentions are deleted. Default: yes.
+- **Q-WRT-9 (WRT-13):** Entity file names: characters illegal on Windows/Obsidian (`\ / : * ? " < > | # ^ [ ]`) replaced by `-`, max 100 characters; names differing only in case are one entity. Default: yes.
