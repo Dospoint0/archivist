@@ -53,5 +53,14 @@ Deletes the file at `path` if it exists and removes the manifest entry. If `path
 - **Field rules (P-51).** `kind="companion"` requires non-empty `sources` and a `source_hash`; `source_hash` (and `source`) given for any other kind raises `ArchivistError`. The title is written verbatim.
 - **Paths (P-52).** `remove_generated` validates `path` by the same rules as `write_generated` (ArchivistError). The `.md` extension must be lower-case. A folder at a candidate name counts as taken.
 
+## Clarifications, round 3 (P-54 to P-58, from review)
+- **Publish without clobbering (P-54).** A new file at a free name is published with a no-replace operation (`os.link(tmp, target)` then unlink the temp file; fail if the target appeared). A reused name is re-checked (exact name, hash) immediately before `os.replace`. If a user file appears in between, treat the name as taken and continue down the ladder.
+- **Exact on-disk names (P-55).** Before deleting or replacing, confirm the exact on-disk name (from `os.listdir` of the parent) equals the manifest path's name: an exact match always wins over a normalisation (NFC/NFD) or case-insensitive match. A user file differing only by case or Unicode form is never deleted or replaced; for the ladder it counts as taken.
+- **Portable path rules (P-56).** Paths are rejected (ArchivistError) if any component contains `:` or one of `< > " | ? *` or a control character, ends with a space or `.`, or is a Windows reserved name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case, with or without extension). NTFS junctions are treated like symlinks (`Path.is_junction()`).
+- **Integer quoting (P-57).** Any value matching `[-+]?[0-9_]+` (and the other YAML int forms) is quoted, e.g. `08`, `+089`, `0_9`, `+_1`.
+- **remove_generated semantics (P-58).** It always drops the manifest entry for a valid manifest path. It deletes the file only if it's a regular file (not a symlink) with the exact name, under no symlinked or junction parent; a folder, a symlink, or a symlinked parent is left alone, without raising.
+- **Stale entries (P-59).** When a reused manifest name is now held by a user file (lookalike or race), the old manifest entry is dropped, so the user's file is treated as a source again.
+- **Legacy paths (P-60).** `remove_generated` accepts any path already in the manifest even if it breaks P-56 (traversal is still rejected), so old entries can be dropped. If hard links aren't supported, a new file is created with O_EXCL instead (never overwrites; not atomic).
+
 ## Libraries
 Python stdlib, pydantic and the existing `archivist.scan`. No YAML library (a YAML parser may be used in tests only if one is already installed; otherwise test the quoting rules by string comparison).

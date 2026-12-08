@@ -8,7 +8,7 @@ Updated by the lead agent after each module passes.
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
 | Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
 | PDF text converter | passed 78/78; reviewed; fixes applied (P-42..P-44) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
-| Generated-file helper (shared, P-7) | hidden tests pass 408/408; review in progress | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
+| Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
 | Image and scan converter | not started | | | D46, D67 benchmark |
 | Entity extraction | not started | | | |
@@ -89,6 +89,8 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-36r | A generated file keeps its collision name once assigned | Stable links (D60) |
 | P-40r | Unchanged writes still update manifest sources | Manifest stays accurate |
 | P-53 | `Manifest.load` treats a symlinked `.archivist` or `manifest.json` as no manifest (generated files then recognised by marker only); unchanged unreadable files no longer appear in `errors` | Load never follows links; follows from P-46 |
+| P-54..P-58 | Helper: no-replace publish (os.link), exact on-disk name must match before delete/replace, Windows-illegal path parts rejected, all YAML int forms quoted, remove drops entry but never deletes folders/symlinks | Review found ways to overwrite user files (D8) |
+| P-59, P-60 | Helper drops a manifest entry whose name a user file now holds; legacy manifest paths removable; O_EXCL fallback without hard links | A stale entry would hide a user note from indexing |
 | P-49..P-52 | Time truncated to seconds; CRLF→LF; companion field rules; path validation in remove | Byte-exact, fail-loud helper |
 
 ## Dependencies

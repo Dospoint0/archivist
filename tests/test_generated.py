@@ -435,3 +435,252 @@ def test_remove_validates_path(vault: Path, path: str) -> None:
     m = Manifest.load(vault)
     with pytest.raises(ArchivistError):
         remove_generated(vault, m, path)
+
+
+# ---------------------------------------------------------------- round 3
+
+import archivist.generated as gen  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "names, name, expected",
+    [
+        (["notes.md"], "notes.md", "exact"),
+        (["Notes.md"], "notes.md", "lookalike"),
+        (["NOTES.MD", "notes.md"], "notes.md", "exact"),
+        (["notes.md", "NOTES.MD"], "notes.md", "exact"),
+        ([unicodedata.normalize("NFD", "Café.md")], "Café.md", "lookalike"),
+        ([unicodedata.normalize("NFD", "Café.md"), "Café.md"], "Café.md", "exact"),
+        (["other.md"], "notes.md", None),
+        ([], "notes.md", None),
+    ],
+)
+def test_exact_match(names: list[str], name: str, expected: str | None) -> None:
+    got = gen._exact_match(names, name)
+    assert got == expected, f"names {names!r}, name {name!r}: expected {expected}, got {got}"
+
+
+def test_nfc_and_nfd_both_present(vault: Path) -> None:
+    m = Manifest.load(vault)
+    nfc = unicodedata.normalize("NFC", "Café.md")
+    nfd = unicodedata.normalize("NFD", "Café.md")
+    assert write(vault, m, path=nfc) == nfc
+    (vault / nfd).write_bytes(b"mine")
+    assert write(vault, m, path=nfc, body="two") == nfc
+    assert (vault / nfd).read_bytes() == b"mine"
+    assert (vault / nfc).read_text().endswith("\ntwo\n")
+    (vault / nfc).write_text("edited")
+    write(vault, m, path=nfc, body="three", overwrite_edited=True)
+    assert (vault / nfd).read_bytes() == b"mine"
+    remove_generated(vault, m, nfc)
+    assert not (vault / nfc).exists()
+    assert (vault / nfd).read_bytes() == b"mine"
+
+
+def test_manifest_name_held_by_lookalike_moves_down(vault: Path) -> None:
+    nfc = unicodedata.normalize("NFC", "Café.md")
+    nfd = unicodedata.normalize("NFD", "Café.md")
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path=nfc, kind="entity", hash=HASH))
+    (vault / nfd).write_bytes(b"mine")  # our file is gone; a user file looks like it
+    assert write(vault, m, path=nfc) == "_" + nfc
+    assert (vault / nfd).read_bytes() == b"mine"
+    assert not (vault / nfc).exists()
+    assert m.get(nfc) is None, "P-59: old entry must be dropped"
+    assert m.get("_" + nfc) is not None
+
+
+def test_remove_leaves_lookalike(vault: Path) -> None:
+    nfc = unicodedata.normalize("NFC", "Café.md")
+    nfd = unicodedata.normalize("NFD", "Café.md")
+    (vault / nfd).write_bytes(b"mine")
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path=nfc, kind="entity", hash=HASH))
+    remove_generated(vault, m, nfc)
+    assert (vault / nfd).read_bytes() == b"mine"
+    assert m.get(nfc) is None
+
+
+def test_race_user_file_appears_at_free_name(vault: Path, monkeypatch) -> None:
+    class Racy(gen._TempFile):
+        def __init__(self, folder: Path, data: bytes) -> None:
+            super().__init__(folder, data)
+            if not (folder / "x.md").exists():
+                (folder / "x.md").write_bytes(b"user")
+
+    monkeypatch.setattr(gen, "_TempFile", Racy)
+    m = Manifest.load(vault)
+    assert write(vault, m) == "_x.md"
+    assert (vault / "x.md").read_bytes() == b"user"
+    assert m.get("x.md") is None and m.get("_x.md") is not None
+    assert sorted(p.name for p in vault.iterdir()) == ["_x.md", "x.md"]
+
+
+def test_race_user_edit_before_replace(vault: Path, monkeypatch) -> None:
+    m = Manifest.load(vault)
+    write(vault, m, body="one")
+
+    class Racy(gen._TempFile):
+        def __init__(self, folder: Path, data: bytes) -> None:
+            super().__init__(folder, data)
+            (folder / "x.md").write_bytes(b"user edit")
+
+    monkeypatch.setattr(gen, "_TempFile", Racy)
+    assert write(vault, m, body="two") == "_x.md"
+    assert (vault / "x.md").read_bytes() == b"user edit"
+    assert sorted(p.name for p in vault.iterdir()) == ["_x.md", "x.md"]
+    assert m.get("x.md") is None, "P-59: old entry must be dropped"
+    assert [e.path for e in m.entries()] == ["_x.md"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["a:b.md", "a/b:c.md", "x<.md", "x>.md", 'x".md', "x|.md", "x?.md", "x*.md",
+     "x\x01.md", "dir /x.md", "dir./x.md", "CON.md", "con.md", "con.txt.md", "Nul.md",
+     "aux/x.md", "COM1.md", "lpt9.md", "PRN/x.md"],
+)
+def test_write_rejects_unportable_paths(vault: Path, path: str) -> None:
+    m = Manifest.load(vault)
+    with pytest.raises(ArchivistError):
+        write(vault, m, path=path)
+    with pytest.raises(ArchivistError):
+        remove_generated(vault, m, path)
+    assert list(vault.iterdir()) == [], f"input {path!r} wrote {list(vault.iterdir())}"
+
+
+@pytest.mark.parametrize("path", ["CONSOLE.md", "COM10.md", "LPT0.md", "x.y.md", "_CON.md"])
+def test_portable_names_accepted(vault: Path, path: str) -> None:
+    assert write(vault, Manifest.load(vault), path=path) == path
+
+
+def test_junction_treated_as_symlink(vault: Path, monkeypatch) -> None:
+    (vault / "j").mkdir()
+    real = Path.is_junction
+    monkeypatch.setattr(Path, "is_junction", lambda self: self.name == "j" or real(self))
+    m = Manifest.load(vault)
+    with pytest.raises(ArchivistError):
+        write(vault, m, path="j/x.md")
+    assert list((vault / "j").iterdir()) == []
+
+
+@pytest.mark.parametrize("value", ["08", "+089", "0_9", "+_1", "-0_7", "1__2"])
+def test_integer_like_values_quoted(value: str) -> None:
+    got = header_value(render(model=value), "model")
+    assert got == json.dumps(value), f"input {value!r}: expected quoted, got {got!r}"
+
+
+def test_remove_leaves_folder(vault: Path) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="x.md", kind="entity", hash=HASH))
+    (vault / "x.md").mkdir()
+    (vault / "x.md" / "inner").write_bytes(b"mine")
+    remove_generated(vault, m, "x.md")
+    assert (vault / "x.md" / "inner").read_bytes() == b"mine"
+    assert m.get("x.md") is None
+
+
+def test_remove_leaves_symlink(vault: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_bytes(b"mine")
+    (vault / "x.md").symlink_to(outside)
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="x.md", kind="entity", hash=HASH))
+    remove_generated(vault, m, "x.md")
+    assert (vault / "x.md").is_symlink() and outside.read_bytes() == b"mine"
+    assert m.get("x.md") is None
+
+
+def test_remove_leaves_file_under_symlinked_parent(vault: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x.md").write_bytes(b"mine")
+    (vault / "link").symlink_to(outside, target_is_directory=True)
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="link/x.md", kind="entity", hash=HASH))
+    remove_generated(vault, m, "link/x.md")
+    assert (outside / "x.md").read_bytes() == b"mine"
+    assert m.get("link/x.md") is None
+
+
+def test_publish_without_hard_links(vault: Path, monkeypatch) -> None:
+    def no_link(*args, **kwargs):
+        raise PermissionError("no hard links here")
+
+    monkeypatch.setattr(gen.os, "link", no_link)
+    m = Manifest.load(vault)
+    (vault / "x.md").write_bytes(b"mine")
+    assert write(vault, m, body="b") == "_x.md"
+    assert (vault / "x.md").read_bytes() == b"mine"
+    assert m.get("_x.md").hash == hash_file(vault / "_x.md")
+    assert sorted(p.name for p in vault.iterdir()) == ["_x.md", "x.md"]
+
+
+
+# ---------------------------------------------------------------- round 4
+
+
+def test_race_user_file_appears_at_missing_manifest_name(vault: Path, monkeypatch) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="x.md", kind="entity", hash=HASH))  # file is missing
+
+    class Racy(gen._TempFile):
+        def __init__(self, folder: Path, data: bytes) -> None:
+            super().__init__(folder, data)
+            if not (folder / "x.md").exists():
+                (folder / "x.md").write_bytes(b"user")
+
+    monkeypatch.setattr(gen, "_TempFile", Racy)
+    assert write(vault, m) == "_x.md"
+    assert (vault / "x.md").read_bytes() == b"user"
+    assert m.get("x.md") is None, "P-59: old entry must be dropped"
+
+
+def test_vanished_file_before_replace_is_rewritten(vault: Path, monkeypatch) -> None:
+    m = Manifest.load(vault)
+    write(vault, m, body="one")
+
+    class Racy(gen._TempFile):
+        def __init__(self, folder: Path, data: bytes) -> None:
+            super().__init__(folder, data)
+            (folder / "x.md").unlink(missing_ok=True)
+
+    monkeypatch.setattr(gen, "_TempFile", Racy)
+    assert write(vault, m, body="two") == "x.md"
+    assert (vault / "x.md").read_text().endswith("\ntwo\n")
+    assert [e.path for e in m.entries()] == ["x.md"]
+
+
+@pytest.mark.parametrize("path", ["a:b.md", "CON.md", "dir./x.md", "x?.md", "legacy.txt"])
+def test_remove_accepts_legacy_manifest_paths(vault: Path, path: str) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path=path, kind="entity", hash=HASH))
+    (vault / path).parent.mkdir(parents=True, exist_ok=True)
+    (vault / path).write_bytes(b"generated")
+    remove_generated(vault, m, path)
+    assert m.get(path) is None
+    assert not (vault / path).exists(), f"input {path!r}: file not deleted"
+
+
+def test_remove_legacy_entry_keeps_lookalike(vault: Path) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="a:b.md", kind="entity", hash=HASH))
+    (vault / "A:B.md").write_bytes(b"mine")
+    remove_generated(vault, m, "a:b.md")
+    assert m.get("a:b.md") is None
+    assert (vault / "A:B.md").read_bytes() == b"mine"
+
+
+def test_remove_still_rejects_traversal(vault: Path) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="a\\x.md", kind="entity", hash=HASH))
+    for path in ["a\\x.md", "/x.md", "../x.md", "./x.md", "a/../x.md", ""]:
+        with pytest.raises(ArchivistError):
+            remove_generated(vault, m, path)
+    assert m.get("a\\x.md") is not None
+
+
+def test_remove_unrecorded_unportable_path_raises(vault: Path) -> None:
+    (vault / "a:b.md").write_bytes(b"mine")
+    with pytest.raises(ArchivistError):
+        remove_generated(vault, Manifest.load(vault), "a:b.md")
+    assert (vault / "a:b.md").read_bytes() == b"mine"
