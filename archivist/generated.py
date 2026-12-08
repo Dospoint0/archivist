@@ -92,6 +92,13 @@ def _scalar(value: object, what: str) -> str:
     return _quote(value) if _needs_quotes(value) else value
 
 
+def _lf(value: object) -> object:
+    """CRLF and lone CR become LF (P-50); non-strings pass through for type checks."""
+    if isinstance(value, str):
+        return value.replace("\r\n", "\n").replace("\r", "\n")
+    return value
+
+
 def _check_kind(kind: object) -> None:
     if kind not in _KINDS:
         raise ArchivistError(f"unknown generated-file kind: {kind!r}")
@@ -127,6 +134,11 @@ def render_generated(
         raise TypeError(f"body must be a str, got {type(body).__name__}")
     if any(ch in title for ch in "\r\n\x85\u2028\u2029"):
         raise ArchivistError(f"title must be a single line: {title!r}")
+    if kind == "companion":
+        if source is None or source_hash is None:
+            raise ArchivistError("a companion needs both source and source_hash")
+    elif source is not None or source_hash is not None:
+        raise ArchivistError(f"source and source_hash are only for companions, not {kind!r}")
 
     lines = ["---", f"archivist: {kind}"]
     if source is not None:
@@ -144,9 +156,9 @@ def render_generated(
                 lines.append(f"{key}: []")
             else:
                 lines.append(f"{key}:")
-                lines.extend(f"  - {_scalar(item, key)}" for item in value)
+                lines.extend(f"  - {_scalar(_lf(item), key)}" for item in value)
         elif isinstance(value, str):
-            lines.append(f"{key}: {_scalar(value, key)}")
+            lines.append(f"{key}: {_scalar(_lf(value), key)}")
         else:
             raise TypeError(
                 f"extra[{key!r}] must be a str or a tuple of str, got {type(value).__name__}"
@@ -227,6 +239,21 @@ class _Listing:
         return name in self._names or os.path.lexists(self.folder / name)
 
 
+def _ladder_positions(manifest: Manifest, prefix: str, name: str) -> list[int]:
+    """Underscore counts k for which `prefix + "_"*k + name` is in the manifest, ascending."""
+    positions = []
+    for found in manifest.entries():
+        if not found.path.startswith(prefix):
+            continue
+        rest = found.path[len(prefix) :]
+        if "/" in rest or not rest.endswith(name):
+            continue
+        head = rest[: len(rest) - len(name)]
+        if head == "_" * len(head):
+            positions.append(len(head))
+    return sorted(positions)
+
+
 def _without_generated_line(text: str) -> list[str]:
     """Lines of `text` minus the header's `generated:` line."""
     lines = text.split("\n")
@@ -300,6 +327,8 @@ def write_generated(
     if kind == "companion":
         if not sources:
             raise ArchivistError("a companion needs its source in sources[0]")
+        if source_hash is None:
+            raise ArchivistError("a companion needs a source_hash")
         source = sources[0].rsplit("/", 1)[-1]
     text = render_generated(
         kind=kind,
@@ -321,19 +350,29 @@ def write_generated(
         raise ArchivistError(f"not a folder: {folder}")
     listing = _Listing(folder)
 
-    # D60 / P-36: first candidate that is ours (same kind) or entirely free.
+    # D60 / P-36r: reuse our own name anywhere on the ladder; else the first free one.
     prefix = "/".join(folder_parts) + "/" if folder_parts else ""
-    underscores = 0
-    while True:
-        candidate = "_" * underscores + name
-        actual = prefix + candidate
-        entry = manifest.get(actual)
-        if entry is not None:
-            if entry.kind == kind:
-                break
-        elif not listing.present(candidate):
+
+    def ours(found: ManifestEntry) -> bool:
+        if found.kind != kind:
+            return False
+        return kind != "companion" or found.sources[:1] == sources[:1]
+
+    entry = None
+    for underscores in _ladder_positions(manifest, prefix, name):
+        found = manifest.get(prefix + "_" * underscores + name)
+        if found is not None and ours(found):
+            entry = found
+            candidate = "_" * underscores + name
             break
-        underscores += 1
+    else:
+        underscores = 0
+        while True:
+            candidate = "_" * underscores + name
+            if manifest.get(prefix + candidate) is None and not listing.present(candidate):
+                break
+            underscores += 1
+    actual = prefix + candidate
 
     target = listing.disk_path(candidate)
     new_entry = ManifestEntry(
@@ -353,7 +392,15 @@ def write_generated(
             if not overwrite_edited:
                 raise EditedFileError(f"generated file was corrected by the user: {actual}")
         elif _same_apart_from_generated(target, text):
-            return actual  # P-40: unchanged; keep the file and the manifest entry
+            # P-40r: unchanged file; only the entry's sources follow the caller.
+            if entry.sources != new_entry.sources:
+                manifest.record(
+                    ManifestEntry(
+                        path=entry.path, kind=entry.kind, hash=entry.hash,
+                        sources=new_entry.sources,
+                    )
+                )
+            return actual
 
     folder.mkdir(parents=True, exist_ok=True)
     _check_no_symlinks(root_path, folder_parts)
@@ -365,9 +412,7 @@ def write_generated(
 def remove_generated(root: str | os.PathLike, manifest: Manifest, path: str) -> None:
     """Delete a generated file listed in the manifest and drop its entry (P-41)."""
     root_path = _check_root(root, manifest)
-    if not isinstance(path, str):
-        raise TypeError(f"path must be a str, got {type(path).__name__}")
-    path = unicodedata.normalize("NFC", path)
+    path = _check_path(path)
     if manifest.get(path) is None:
         raise ArchivistError(f"not a generated file in the manifest: {path!r}")
     parts = path.split("/")

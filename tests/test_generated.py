@@ -127,7 +127,8 @@ def test_render_timezones() -> None:
         "{x", "}x", "#x", "&x", "*x", "!x", "|x", ">x", "'x", '"x', "%x", "@x", "`x",
         "a\nb", "true", "TRUE", "No", "yes", "off", "null", "Null", "~", "1.5", "42",
         "-3", "0x1F", "1e3", ".inf", "-.INF", ".NaN", "2026-12-08", "1:30", "key:",
-        "tab\there", "ctl\x7f",
+        "tab\there", "ctl\x7f", "y", "N", "on", "0o17", "0b1", "1_000", "+1", "=", "<<",
+        "2026-12-08T11:00:00Z", "line\u2028sep",
     ],
 )
 def test_render_quotes_unsafe_values(value: str) -> None:
@@ -266,7 +267,9 @@ def test_unchanged_content_not_rewritten(vault: Path) -> None:
     assert write(vault, m, body="same", generated=T1, sources=("other",)) == "x.md"
     assert (vault / "x.md").read_bytes() == before
     assert os.stat(vault / "x.md").st_mtime_ns == 1
-    assert m.get("x.md") == entry
+    assert m.get("x.md") == ManifestEntry(
+        path="x.md", kind=entry.kind, hash=entry.hash, sources=("other",)
+    ), m.get("x.md")  # P-40r
 
 
 def test_edited_file_raises(vault: Path) -> None:
@@ -339,3 +342,96 @@ def test_remove_refuses_user_file(vault: Path) -> None:
     with pytest.raises(ArchivistError):
         remove_generated(vault, m, "user.md")
     assert user.read_bytes() == b"mine"
+
+
+# ---------------------------------------------------------------- round 2
+
+
+def test_stable_name_after_earlier_candidate_frees(vault: Path) -> None:
+    user = vault / "x.md"
+    user.write_bytes(b"mine")
+    m = Manifest.load(vault)
+    assert write(vault, m) == "_x.md"
+    user.unlink()  # x.md is free now, but the name never moves (P-36r)
+    assert write(vault, m, body="two") == "_x.md"
+    assert not user.exists()
+    (vault / "_x.md").unlink()  # missing file is recreated at its recorded name
+    assert write(vault, m, body="two") == "_x.md"
+    assert not user.exists()
+
+
+def test_companion_ladder_matches_source(vault: Path) -> None:
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="a.pdf.md", kind="companion", hash=HASH, sources=("A.pdf",)))
+    kw = dict(path="a.pdf.md", kind="companion", source_hash=HASH, sources=("a.pdf",))
+    assert write(vault, m, **kw) == "_a.pdf.md"
+    assert m.get("a.pdf.md").sources == ("A.pdf",)
+    assert write(vault, m, body="again", **kw) == "_a.pdf.md"
+
+
+def test_unchanged_does_not_record_when_same_sources(vault: Path) -> None:
+    m = Manifest.load(vault)
+    write(vault, m, sources=("s",))
+    entry = m.get("x.md")
+    write(vault, m, sources=("s",), generated=T1)
+    assert m.get("x.md") is entry
+
+
+def test_microseconds_truncated() -> None:
+    t = datetime(2026, 12, 8, 11, 0, 0, 999999)
+    assert header_value(render(generated=t), "generated") == "2026-12-08T11:00:00Z"
+    aware = t.replace(tzinfo=timezone(timedelta(hours=-5)))
+    assert header_value(render(generated=aware), "generated") == "2026-12-08T16:00:00Z"
+
+
+def test_line_endings_in_extra() -> None:
+    text = render(extra={"note": "a\r\nb\rc", "list": ("x\r\ny", "ok")})
+    assert 'note: "a\\nb\\nc"\n' in text, text
+    assert '  - "x\\ny"\n  - ok\n' in text, text
+    assert "\r" not in text
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(kind="companion", source_hash=HASH),
+        dict(kind="companion", source="a.pdf"),
+        dict(kind="entity", source="a.pdf"),
+        dict(kind="entity", source_hash=HASH),
+        dict(kind="folder_summary", source="a.pdf", source_hash=HASH),
+    ],
+)
+def test_render_field_rules(kw: dict) -> None:
+    with pytest.raises(ArchivistError):
+        render(**kw)
+
+
+def test_write_field_rules(vault: Path) -> None:
+    m = Manifest.load(vault)
+    with pytest.raises(ArchivistError):
+        write(vault, m, path="a.pdf.md", kind="companion", sources=(), source_hash=HASH)
+    with pytest.raises(ArchivistError):
+        write(vault, m, path="a.pdf.md", kind="companion", sources=("a.pdf",))
+    with pytest.raises(ArchivistError):
+        write(vault, m, kind="entity", source_hash=HASH)
+    assert list(vault.iterdir()) == [] and len(m) == 0
+
+
+def test_title_verbatim() -> None:
+    assert "\n#  *odd* title: yes \n" in render(title=" *odd* title: yes ")
+
+
+def test_folder_at_candidate_is_taken(vault: Path) -> None:
+    (vault / "x.md").mkdir()
+    m = Manifest.load(vault)
+    assert write(vault, m) == "_x.md"
+    assert (vault / "x.md").is_dir()
+
+
+@pytest.mark.parametrize(
+    "path", ["", "/abs.md", "../x.md", "a/../x.md", "./x.md", "a\\x.md", "x.txt", "x.MD"]
+)
+def test_remove_validates_path(vault: Path, path: str) -> None:
+    m = Manifest.load(vault)
+    with pytest.raises(ArchivistError):
+        remove_generated(vault, m, path)

@@ -108,7 +108,9 @@ def test_no_source_lines_without_source(gen):
 
 @pytest.mark.parametrize("kind", ["companion", "entity", "folder_summary", "aliases"])
 def test_marker_line_is_kind(gen, kind):
-    text = render(gen, kind=kind)
+    # P-51: a companion needs its source fields.
+    extra = dict(source="report.pdf", source_hash=HASH) if kind == "companion" else {}
+    text = render(gen, kind=kind, **extra)
     check("first two lines", kind, ["---", f"archivist: {kind}"], text.split("\n")[:2])
 
 

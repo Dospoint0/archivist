@@ -26,7 +26,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Environment
 
-- GPU: the owner's terminal shows the RTX 4070 Laptop (8188 MiB, driver 620.85.02). Inside the lead agent's sandbox `nvidia-smi` fails ("couldn't communicate with the NVIDIA driver") and `ls -l /dev/nvidia*` prints only `total 0` (no /dev/nvidia0 or /dev/nvidiactl device nodes visible). The sandbox hides the GPU devices; GPU work waits until the sandbox exposes /dev/nvidia*.
+- GPU: the owner's terminal shows the RTX 4070 Laptop (8188 MiB, driver 620.85.02). Inside the lead agent's sandbox `nvidia-smi` fails ("couldn't communicate with the NVIDIA driver") and `ls -l /dev/nvidia*` prints only `total 0` (no /dev/nvidia0 or /dev/nvidiactl device nodes visible). The sandbox hides the GPU devices. A worker subagent sees the same: `nvidia-smi` exit 9 ("couldn't communicate with the NVIDIA driver"), `ls -l /dev/nvidia*` exit 2 ("No such file or directory"). GPU work (model benchmarks, fit tests) waits until the sandbox exposes /dev/nvidia*.
 - The home directory is read-only to agents: Cargo, uv and temp dirs are redirected into the repo (target/cargo-home, .uv-cache, target/tmp, .python).
 
 ## Provisional decisions (lead; owner reviews in batches)
