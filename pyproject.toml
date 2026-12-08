@@ -19,13 +19,30 @@ dependencies = [
     "pydantic>=2,<3",
     "platformdirs>=4,<5",
     "pymupdf>=1.24,<2",
+    "txtai>=9,<10",
+    "llama-cpp-python==0.3.19",
+    "faster-whisper>=1.1,<2",
+    "av>=12",
+    "nvidia-ml-py>=12",
+    "psutil>=5.9",
+    "PyYAML>=6,<7",
+    "Pillow>=10",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]
+bench = ["pywhispercpp>=1.3", "jiwer>=3"]
 
 [project.scripts]
 archivist = "archivist.cli:app"
+
+[tool.uv.sources]
+llama-cpp-python = { index = "llama-cuda" }
+
+[[tool.uv.index]]
+name = "llama-cuda"
+url = "https://abetlen.github.io/llama-cpp-python/whl/cu124"
+explicit = true
 
 [tool.maturin]
 python-source = "."

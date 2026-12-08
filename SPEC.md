@@ -92,6 +92,38 @@ A local assistant that answers questions about a folder of personal notes, built
 | D69 | D24 applies only to links that name an entity. Citations and source links may point to user files (WRT-3, WRT-4). | Citations must reach the exact source. |
 | D70 | While answering, the embedding model and reranker stay loaded alongside the answer model. One-model-at-a-time (D41) still applies during ingest (CAT-13). | Every question needs all three. |
 | D71 | A Summarizer module makes the model call for folder summaries; Writers only write files (ENT-6, WRT-7). | One module per model call; Writers stay model-free. |
+| D72 | Each task's model is chosen by benchmark on the development machine — accuracy first, then speed, and it must fit the 4 GB budget — from the licence-checked candidates in docs/research/models.md (Q-CAT-1, CAT-3). | Accuracy first (D36); licences checked (D31). |
+| D73 | v1 supports NVIDIA GPUs (CUDA) only. AMD, Intel and Apple GPUs and machines without a GPU get a clear "not supported yet" message (Q-CAT-2, CAT-7). | Focus on the target hardware; see D66. |
+| D74 | Hardware detection uses nvidia-ml-py (VRAM, driver) and psutil (RAM, CPU) (Q-CAT-3, CAT-8). | BSD-licensed, standard tools. |
+| D75 | Model files are downloaded on first run, after the user confirms, from Hugging Face into the app-data models folder, and their hash is verified. `ARCHIVIST_MODELS_DIR` points to pre-downloaded files instead (Q-CAT-4, CAT-9). | D6: no connection needed after setup. |
+| D76 | While answering, the embedding model, reranker and answer model are loaded together, so together they must fit the 4 GB budget (Q-CAT-5; extends D70). | Owner clarification. |
+| D77 | The model-based support check (D17) is enabled for an answer model only if it measurably improves sourcing accuracy on the evaluation set (Q-CAT-6, CAT-12). | "Capable enough" defined by measurement. |
+| D78 | PDF companions mark pages with visible headings `## Page N` (physical, 1-based), linkable from citations (Q-PDF-1, PDF-2). | Exact-page citations (D38). |
+| D79 | Mixed PDFs are decided per page: pages without a text layer go to the scan converter; one companion per PDF (Q-PDF-2, PDF-3). | One file per source (D11). |
+| D80 | No size, page or time limits for PDFs for now (Q-PDF-3). | Revisit if a problem appears. |
+| D81 | Audio is decoded with PyAV (bundled FFmpeg libraries), not a system ffmpeg (Q-AUD-1, AUD-2). | Nothing extra for the user to install. |
+| D82 | Transcripts have one line per segment, `[HH:MM:SS] text` (Q-AUD-2, AUD-3). | Exact timestamp citations (D38). |
+| D83 | Audio is transcribed in the spoken language (auto-detected), recorded as `language:` in the header; no translation (Q-AUD-3, AUD-4). | Faithful text for quote verification. |
+| D84 | No absolute word-error-rate bar: the D63 benchmark winner is chosen, and later model changes must not regress (Q-AUD-4, AUD-5). | Relative acceptance (D36). |
+| D85 | The test books are Alice's Adventures in Wonderland (famous) and The Gold of Fairnilee (obscure), with their LibriVox recordings (Q-AUD-5; fixes D39, D42). | Owner choice. |
+| D86 | An image companion holds a verbatim Markdown transcription of the visible text; if there is no text, a `## Description` section with one short paragraph (Q-IMG-1, IMG-2). | Photos without text still become searchable. |
+| D87 | HEIC images are not supported in v1 (Q-IMG-2, IMG-5). | No extra dependency. |
+| D88 | Entity types are open: a free-text type; the prompt suggests person, place, organisation, item, event, quest, creature (Q-ENT-1, ENT-2). | Works for any kind of notes. |
+| D89 | A fact's date: frontmatter `date`/`created`, else an ISO date in the file name, else the file's modification time; ties ordered by natural-sort path, then position in the note (Q-ENT-2, ENT-3). | Chronological Mentions (D19). |
+| D90 | One Mention line per distinct extracted fact; a note that only names the entity gets one "mentioned" line (Q-ENT-3, ENT-4). | Every fact traceable to its source. |
+| D91 | Entities are vault-wide, merged by case-insensitive name plus aliases (extracted and _aliases.md; the user's edits win). Same-name different things are not split automatically; the user splits them by correction (D58) (Q-ENT-4, ENT-5). | Simple, predictable merging. |
+| D92 | The entity status line (D19) is written by the Summarizer module; Writers stay model-free (Q-ENT-5, ENT-6). | One module per model call (D71). |
+| D93 | Extraction acceptance: real-model recall ≥ 80 % against a hand-labelled entity list from the test books, at temperature 0 (Q-ENT-6, ENT-9). | A measurable bar. |
+| D94 | YAML frontmatter is parsed with PyYAML (Q-WRT-0). | Needed to repair structure and read corrections (D58). |
+| D95 | An entity page sits in the lowest common folder of all notes that mention it, and moves up when mentions spread (Q-WRT-1, WRT-1). | Pages stay near their notes. |
+| D96 | Entity page layout: header (+ aliases), warning, `# Name`, `**Status:** …`, `Your note: [[…]]` when one exists, `## Mentions` with `- YYYY-MM-DD — fact — [[source#heading]]` lines, oldest first (Q-WRT-2, WRT-2). | Latest state last (D19). |
+| D97 | Links to user notes and sources are wikilinks with heading/page anchors, e.g. `[[session3.md#Tavern\|session3 › Tavern]]`; audio citations link to the companion's timestamp (Q-WRT-3, WRT-3). | Exact, clickable citations (D38, D69). |
+| D98 | "Your own note" for an entity (D20) is any note whose file name equals the entity's name or an alias, case-insensitively; with several, all are linked (Q-WRT-4, WRT-4). | Predictable rule. |
+| D99 | Folder summary layout: a 1–3 sentence summary (Summarizer), then a `## Contents` list linking the folder's notes and subfolders (Q-WRT-5, WRT-7). | Context for retrieval and the user (D7). |
+| D100 | `_aliases.md` format: header, a "you may edit this file" comment, `# Aliases`, one line per entity `- Name: alias, alias`. Moving an alias reassigns it; deleting it un-merges (Q-WRT-6, WRT-9, WRT-11). | One readable place to review merges (D23, D25). |
+| D101 | After the user edits `_aliases.md`, the app never rewrites it; newly found aliases appear only on entity pages, and `archivist status` lists them for the user to add (Q-WRT-7, WRT-10). | D25: the user's version is authoritative. |
+| D102 | When a note changes or is deleted, its old Mention lines are removed (entity pages are rebuilt from a fact store in app-data); pages left with no mentions are deleted (Q-WRT-8, WRT-12). | No stale facts. |
+| D103 | Entity file names replace characters illegal on Windows/Obsidian (`\ / : * ? " < > \| # ^ [ ]`) with `-`, max 100 characters; names differing only in case are one entity (Q-WRT-9, WRT-13). | Portable file names. |
 
 ## System overview
 

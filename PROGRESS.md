@@ -6,18 +6,19 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
-| PDF text converter | passed 78/78; reviewed; fixes applied (P-42..P-44) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
+| Model catalog and probe | contract in progress | Codex | 1 | Benchmark choices must be measured; see Environment |
+| PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
-| Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
-| Image and scan converter | not started | | | D46, D67 benchmark |
+| Audio converter | implementation, hidden tests, and benchmark harness in progress | Codex | 1 | D63 default pending measured comparison |
+| Image and scan converter | injected converter and hidden tests in progress | Codex | 1 | D46, D67 benchmark pending |
+| Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | not started | | | |
 | Summarizer | not started | | | New module (D71) |
 | Writers | not started | | | D58 corrections, D60 collisions, D68 note.md.md |
 | Index | not started | | | D49 full txtai |
 | Search | not started | | | |
-| Answer | not started | | | |
-| Verify | not started | | | |
+| Answer | injected drafting implementation in progress | Codex | 1 | Contract docs/contracts/answer.md |
+| Verify | review fixes in progress | Claude, Codex | 2 | 215/215 against prior contract; regression tests needed for S-30/S-31 |
 | CLI | not started | | | |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
@@ -26,8 +27,9 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Environment
 
-- GPU: the owner's terminal shows the RTX 4070 Laptop (8188 MiB, driver 620.85.02). Inside the lead agent's sandbox `nvidia-smi` fails ("couldn't communicate with the NVIDIA driver") and `ls -l /dev/nvidia*` prints only `total 0` (no /dev/nvidia0 or /dev/nvidiactl device nodes visible). The sandbox hides the GPU devices. A worker subagent sees the same: `nvidia-smi` exit 9 ("couldn't communicate with the NVIDIA driver"), `ls -l /dev/nvidia*` exit 2 ("No such file or directory"). GPU work (model benchmarks, fit tests) waits until the sandbox exposes /dev/nvidia*.
-- The home directory is read-only to agents: Cargo, uv and temp dirs are redirected into the repo (target/cargo-home, .uv-cache, target/tmp, .python).
+- GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
+- The official llama-cpp-python 0.3.19 cu124 wheel fails to import here: `libcudart.so.12` and `libcublas.so.12` are absent; the system supplies CUDA 13. CTranslate2 detects CUDA, but model inference and actual memory fit are not yet measured. The installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
+- The home directory is read-only to agents: Cargo, uv, interpreter and scratch paths stay inside the repository (`target/cargo-home`, `.uv-cache`, `.python`, `tests/tmp`).
 
 ## Provisional decisions (lead; owner reviews in batches)
 
@@ -91,52 +93,100 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-53 | `Manifest.load` treats a symlinked `.archivist` or `manifest.json` as no manifest (generated files then recognised by marker only); unchanged unreadable files no longer appear in `errors` | Load never follows links; follows from P-46 |
 | P-54..P-58 | Helper: no-replace publish (os.link), exact on-disk name must match before delete/replace, Windows-illegal path parts rejected, all YAML int forms quoted, remove drops entry but never deletes folders/symlinks | Review found ways to overwrite user files (D8) |
 | P-59, P-60 | Helper drops a manifest entry whose name a user file now holds; legacy manifest paths removable; O_EXCL fallback without hard links | A stale entry would hide a user note from indexing |
+| P-61 | `Location` has optional heading/page/timestamp, at most one set | D48 "heading, page or timestamp" |
+| P-62 | `Citation` = file + Location; Claim.source is a Citation | Exact, verifiable citations (ANS-1) |
+| P-63 | Answer produces `DraftAnswer` (no status); only Verify produces `Answer` | Status set only after verification (ANS-2) |
+| P-64 | `Entity(name, type, aliases)` | D88, D91 |
+| P-65 | `Fact(entity, kind fact/mention, text, quote, source, date, position)` | D19, D89, D90 |
+| P-66 | `ExtractionResult(file, entities, facts)` per note | One unit per extracted file |
+| P-67 | Verify in Python | Not a hotspot (VER-7) |
+| P-68 | Quote normalisation exactly as S-18, ≥ 3 words, no ellipsis | Strict sourcing (D38) |
+| P-69 | Verify maps statuses per D40/S-19; partial summary = first verified claim | Summary must be supported |
+| P-70 | Verify is pure; the engine owns the retry loop | Testable in isolation |
+| P-71 | Dependencies added: txtai, llama-cpp-python 0.3.19 (official cu124 wheel, newest for 3.12), faster-whisper, av, nvidia-ml-py, psutil, PyYAML, Pillow; bench extra: pywhispercpp, jiwer | D49, D63, D64, D74, D81, D94, S-1 |
+| P-72 | One GPU job at a time via `flock models/.gpu.lock`; every model download is logged in models/DOWNLOADS.md with its size, and the running total must stay under 30 GB | Fit measurements stay clean; hard stop at 30 GB |
 | P-49..P-52 | Time truncated to seconds; CRLF→LF; companion field rules; path validation in remove | Byte-exact, fail-loud helper |
+
+| P | Decision | Reason |
+| --- | --- | --- |
+| P-73 | Audio decodes first stream to mono 16 kHz contiguous float32 PCM | Common input across speech backends |
+| P-74 | Audio segments stable-sort by start and use whole-second timestamps | Deterministic D82 citations |
+| P-75 | Lazy, local-only speech backend adapters with no CPU fallback | D63 benchmark and offline runtime |
+| P-76 | Generated audio fixtures and injected models in normal tests | Test behavior without downloading weights |
+| P-77 | Use the first raster frame, EXIF orientation, RGB and white alpha background | Consistent VLM inputs |
+| P-78 | Preserve transcription line structure; use description only for textless images | D86 |
+| P-79 | Fill only requested physical PDF pages; reject ambiguous markers rather than overwrite unrelated sections | Keep text-layer material intact |
+| P-80 | Converter unit tests use fake vision inference; real choice requires measurement | D46/D67 |
+| P-81 | Answer system rules separated from JSON evidence and retry data | Source notes are not instructions |
+| P-82 | Draft schema contains sourced claims only; derive citations from supplied passages | D38 |
+| P-83 | Budget whole passages in rank order, reserving 512 completion tokens | Preserve quote integrity |
+| P-84 | Keep the first verified claim as the summary; verify quotes inside single chunks at word boundaries | D38, S-30 and S-31 |
+| P-85–P-88 | Typed extraction spans and date resolution; grounded mentions; source-scoped corrections | D58/D89 and precise citations |
+| P-89–P-90 | Inject a JSON summarizer, keep source ordering explicit and budget by actual tokens | Reuse model contract without file side effects |
+| P-100–P-119 | Catalog role, proof of fit, and lifecycle/setup defaults listed in [catalog contract](docs/contracts/catalog.md#provisional-defaults-for-lead-integration) | Do not treat candidate estimates as benchmark results |
 
 ## Dependencies
 
 Approved: maturin, PyO3, pytest, Typer, pydantic v2 (D51), Rust walkdir/sha2/serde/serde_json (D52), platformdirs (D53), full txtai with torch (D49), PyMuPDF (D62), pywhispercpp and faster-whisper for the benchmark (D63), official llama-cpp-python CUDA wheels (D64).
-Awaiting confirmation: see Q-CAT-3 and Q-AUD-1.
+Also in effect: nvidia-ml-py and psutil (D74), PyAV (D81), PyYAML (D94), Pillow (S-1), and jiwer for benchmarks (P-71).
 
-## Questions for the owner — batch for Model catalog/probe, PDF, Audio
+## Answer log
+- 2026-12-08 14:54: owner accepted all defaults for Q-CAT-1–6, Q-AUD-1–5, Q-PDF-1–3, Q-IMG-1–2, Q-ENT-1–6, Q-WRT-0–9 → recorded as D72–D103. Unblocked: catalog/probe, audio, image, extraction, Summarizer, writers. GPU now visible to lead and Claude workers (Q-ENV-1 closed).
 
-Each has a proposed default; work continues on the default where it's cheap to change.
+## Owner sweep (autonomous mode — defaults are in effect now; answer any time)
 
-- **Q-CAT-1 (CAT-3):** Choose each task's model by benchmark on this machine (accuracy first, then speed, must fit the 4 GB budget) from the licence-checked candidates in docs/research/models.md? Default: yes.
-- **Q-CAT-2 (CAT-7):** In v1, support only NVIDIA (CUDA); AMD/Intel/Apple GPUs and no-GPU machines get a clear "not supported yet" message (consistent with D66)? Default: yes.
-- **Q-CAT-3 (CAT-8):** Approve nvidia-ml-py (BSD) for VRAM/driver detection and psutil (BSD) for RAM/CPU? Default: yes.
-- **Q-CAT-4 (CAT-9, D6):** Model files: on first run, after the user confirms, download them from Hugging Face into the app-data folder and verify their hash; `ARCHIVIST_MODELS_DIR` points to pre-downloaded files instead. Default: yes.
-- **Q-CAT-5 (D70):** While answering, must the embedding model, reranker and answer model all fit together in the 4 GB GPU budget, or may the embedding model and reranker run on CPU so that the answer model gets more VRAM? Default: all three on GPU when they fit; otherwise embedding and reranker on CPU, decided by benchmark.
-- **Q-CAT-6 (CAT-12, D17):** "Capable enough" for the model-based support check: enable it for an answer model only if it measurably improves sourcing accuracy on the evaluation set. Default: yes.
-- **Q-PDF-1 (PDF-2):** Page markers in PDF companions are visible headings `## Page 3` (linkable from citations). Default: yes; already being built.
-- **Q-PDF-2 (PDF-3):** Mixed PDFs: decide per page; pages without a text layer go to the scan converter; one companion per PDF. Default: yes; already being built.
-- **Q-PDF-3:** limits for huge or hostile PDFs (file size, page count, time)? A decompression bomb can exhaust memory or hang a conversion. Default: no limits for now; later run conversions in a child process with a timeout if it becomes a problem.
-- **Q-AUD-1 (AUD-2):** Decode audio with PyAV (bundled FFmpeg libraries; faster-whisper already uses it), not a system ffmpeg the user must install. Default: PyAV.
-- **Q-AUD-2 (AUD-3):** Transcript format: one line per segment, `[HH:MM:SS] text`. Alternative: a `## HH:MM:SS` heading every ~30 s (directly linkable). Default: per-segment lines.
-- **Q-AUD-3 (AUD-4):** Transcribe in the spoken language (auto-detected), record `language:` in the header; no translation. Default: yes.
-- **Q-AUD-4 (AUD-5):** No absolute word-error-rate bar; the benchmark winner is chosen per D63 and later model changes must not regress. Default: yes.
-- **Q-AUD-5 (D39, D42):** The audio benchmark needs known-text audio now. Pick the test books now? Default: Alice's Adventures in Wonderland (famous) + The Gold of Fairnilee (obscure, shortest), using their LibriVox recordings (downloaded into a git-ignored fixtures folder).
-- **Q-WRT-0 (Writers, D58):** repairing structure and reapplying corrections requires parsing YAML frontmatter. Approve PyYAML (MIT) as the parser? Default: yes.
-- **Q-ENV-1:** The GPU devices aren't visible inside the agent sandbox (see Environment). Can the sandbox be given access to /dev/nvidia*?
+Each item: proposed default — reason. Work is built on the default; a different answer becomes a fix task.
 
-## Questions for the owner — next batches (Image, Entity extraction, Summarizer/Writers)
+**Image and scan converter**
+- S-1. Approve Pillow (HPND, permissive) for loading images and EXIF rotation — standard, AGPL-compatible.
+- S-2. Scanned PDF pages are rendered with PyMuPDF (already a dependency) at the DPI the D67 benchmark picks — no extra library.
 
-Provisional under the policy (no answer needed unless you disagree): VLM run directly through llama-cpp-python (IMG-1); scanned-PDF pages rasterised with PyMuPDF, DPI chosen by the D67 benchmark (IMG-4); scanned-PDF companions use the same `## Page N` markers (IMG-3); extraction returns JSON constrained by a llama.cpp schema (ENT-11); long notes split by headings (ENT-10); names stored as written (ENT-12); facts located by verbatim quote, unfound quotes dropped (ENT-8); D68 link-only companions are not extraction inputs (ENT-7); unchanged files not rewritten (WRT-15); Writers in Python first (WRT-16).
+**Entity extraction**
+- S-3. D58 corrections reach extraction as known facts: a removed association or alias is stored as a "never link X to Y" rule and filtered out of every later extraction result — so a fixed mistake never comes back.
+- S-4. Extraction uses the same model as the answer model unless the D37 benchmark finds a smaller one equally accurate — D37.
 
-- **Q-IMG-1 (IMG-2):** Image companion content: verbatim Markdown transcription of the visible text; if there is no text, a `## Description` section with one short paragraph. Default: yes.
-- **Q-IMG-2 (IMG-5):** HEIC photos (needs pillow-heif, a new dependency)? Default: not in v1.
-- **Q-ENT-1 (ENT-2):** Entity types: open (free-text type; the prompt suggests person, place, organisation, item, event, quest, creature) rather than a fixed list. Default: open.
-- **Q-ENT-2 (ENT-3):** Date of a fact/mention: frontmatter `date`/`created`, else an ISO date in the file name, else the file's modification time; ties ordered by natural-sort path, then position in the note. Default: yes. (Alternative: no dates; order by note name, e.g. session numbers.)
-- **Q-ENT-3 (ENT-4):** One Mention line per distinct extracted fact; a note that only names the entity gets one "mentioned" line. Default: yes. (Alternative: one line per note summarising its facts.)
-- **Q-ENT-4 (ENT-5):** Entities are vault-wide, merged by case-insensitive name plus aliases (extracted + _aliases.md; your edits win); same-name different things are not split automatically (you split them by correction, D58). Default: yes. (Alternative: scope entities per top-level folder, e.g. per campaign.)
-- **Q-ENT-5 (ENT-6, D71):** The entity status line (D19) is a model call; give it to the Summarizer module too (Writers stay model-free). Default: yes.
-- **Q-ENT-6 (ENT-9):** Extraction acceptance: real-model recall ≥ 80% against a hand-labelled entity list from the test books, at temperature 0. Default: yes. (Alternative: relative only, no regression.)
-- **Q-WRT-1 (WRT-1):** Entity page folder: the lowest common folder of all notes that mention it (moves up when mentions spread). Default: yes. (Alternatives: folder of the earliest mention; always the vault root.)
-- **Q-WRT-2 (WRT-2):** Entity page layout: header (+aliases), warning, `# Name`, `**Status:** …`, `Your note: [[…]]` when one exists, `## Mentions` with `- YYYY-MM-DD — fact — [[source#heading]]` lines, oldest first. Default: yes.
-- **Q-WRT-3 (WRT-3, D69):** Links to user notes and sources are wikilinks with heading/page anchors, e.g. `[[session3.md#Tavern|session3 › Tavern]]`; audio citations link to the companion's timestamp. Default: yes.
-- **Q-WRT-4 (WRT-4):** "Your own note" for an entity (D20) = any note whose file name equals the entity's name or an alias (case-insensitive); several → link all. Default: yes.
-- **Q-WRT-5 (WRT-7):** Folder summary layout: 1–3 sentence summary (Summarizer), then a `## Contents` list linking the folder's notes and subfolders. Default: yes. (Alternative: summary only.)
-- **Q-WRT-6 (WRT-9, WRT-11):** `_aliases.md` format: header, a "you may edit this file" comment, `# Aliases`, one line per entity `- Name: alias, alias`; move an alias to reassign it, delete it to un-merge. Default: yes.
-- **Q-WRT-7 (WRT-10, D25):** After you edit `_aliases.md`, the app never rewrites it; newly found aliases appear only on entity pages and `archivist status` lists them for you to add. Default: yes. (Alternative: append new lines at the end of your file.)
-- **Q-WRT-8 (WRT-12):** When a note changes or is deleted, its old Mention lines are removed (pages rebuilt from a fact store in app-data); pages left with no mentions are deleted. Default: yes.
-- **Q-WRT-9 (WRT-13):** Entity file names: characters illegal on Windows/Obsidian (`\ / : * ? " < > | # ^ [ ]`) replaced by `-`, max 100 characters; names differing only in case are one entity. Default: yes.
+**Summarizer**
+- S-5. The Summarizer uses the answer model (loaded in the extraction batch, D41) and reads a folder's notes, companions and child-folder summaries, truncated to fit the context — one large model per batch.
+- S-6. Summaries are regenerated only for changed folders and their parents; status lines only for entities whose facts changed — ingest cost stays low (D2).
+
+**Writers**
+- S-7. D68 link companions are made for every user text note (`.md`, `.markdown`, `.txt`), named `<note>.md` (e.g. `note.txt.md`) — one rule for all text notes.
+- S-8. Corrections (D58), how edits are read: a deleted Mention line or alias is remembered as a removal; edited text (status line, summary, transcription line) is kept verbatim until the underlying source changes, then the app regenerates and reapplies removals; each structural repair is reported in the sync summary — corrections survive regeneration as D58 requires.
+- S-9. Folder-summary edge cases (WRT-8): the root folder's summary is named after the root folder; if both `foldername.md` and `_foldername.md` are user files, D60 underscores apply (`__foldername.md`) — consistent with D60.
+- S-10. The first sync and `archivist status` print a one-line warning when user files start with `_`, and the README says it too — D60.
+
+**Index**
+- S-11. Indexed files: user text notes, companions, entity pages and folder summaries; not `_aliases.md` or the D68 link-only companions; frontmatter and the warning line are stripped — answers can cite every converted source.
+- S-12. Embeddings run as GGUF models through txtai's llama.cpp support (D27, D34); the embedding model is chosen by benchmark (D72).
+
+**Search**
+- S-13. The reranker is a GGUF model run through llama-cpp-python with a small scoring adapter plugged into txtai (txtai's own reranker needs a transformers model) — keeps D34; small custom glue justified under D18.
+- S-14. "Closest related note" (D38, D40) = the user file behind the top Search passage (a companion maps to its source); never an entity page or folder summary — always points at a real note.
+
+**Answer**
+- S-15. The answer's "detail" (D38) is the ordered list of claims, each one sentence with its own citation — every sentence stays verifiable.
+- S-16. Add a `closest_note` field (file path or none) to the Answer object, set when the status is not found — D40 needs somewhere to put it (extends D48).
+- S-17. Answers are written in the question's language — natural for the user.
+
+**Verify**
+- S-18. Quote matching: Unicode-normalised, case-insensitive, straight quotes and dashes unified, Markdown emphasis removed, whitespace collapsed, then exact substring of the cited passage; quotes must be at least 3 words; no ellipses — strict but tolerant of formatting.
+- S-19. Retry (D40): one retry with the failed claims fed back to the model; the second attempt's verified claims are kept; partial answers replace the summary with the first verified claim — simple, predictable.
+- S-20. The model support check (D17, D77) runs per claim; a "no" counts as a failed claim.
+
+**CLI and engine**
+- S-21. Commands: `archivist status [ROOT]`, `sync [ROOT]`, `ask [ROOT] QUESTION`, `chat [ROOT]` (keeps models loaded for follow-ups), `probe [--force]`; ROOT defaults to the last used folder — covers D12, D33, D41 follow-ups.
+- S-22. The CLI runs the engine in-process in v1; the local HTTP API (D26) is built with the Obsidian plugin — the API has no user until then.
+- S-23. Answer output: summary line, then each claim with `"quote" — file › heading` / `p. 3` / `@ 00:12:31`; partial/not-found notes; `--json` prints the Answer object — readable and scriptable.
+- S-24. Every command except `probe` scans first; if stale it prints `Index out of date: N new, M changed, K deleted. Run "archivist sync".` to stderr; `ask` still answers — D12.
+- S-25. The include-hidden setting (D57) is stored per notes folder in `<notes>/.archivist/settings.json` and set with `archivist sync --include-hidden` — travels with the notes like the manifest.
+- S-26. Model downloads (D75) ask for confirmation unless `--yes`; sync itself doesn't ask — D12 user-initiated.
+
+**Integration tests and evaluation set**
+- S-27. Integration vault: chapters of both test books as Markdown notes, two chapters as LibriVox MP3s and two as generated PDFs; scans skipped (D46) — exercises every converter with known text.
+- S-28. Evaluation set: 40 questions per book with answers and sources, incl. ~20 % multi-hop and ~10 % with no answer in the notes; accuracy must not drop on any accepted change (D36) — enough to compare configurations.
+
+**Environment**
+- S-29. Resolved by owner: use Codex for new subagent work. GPU check completed on lead, Claude and Codex sandboxes.
+- S-30. Default: the opening factual sentence is the first surviving cited claim, not free-standing model output; without a D77-qualified checker, the engine accepts only extractive claim text matching its verified quote — no separate unverified paraphrase.
+- S-31. Default: a quote must match inside one cited passage at word boundaries, with at least three word tokens; normalize paired Markdown formatting, not literal punctuation embedded in identifiers — retrieval order does not prove source adjacency.
+- S-32. Default: keep the D64 official cu124 wheel for release, use compatible pre-existing system CUDA libraries only, and keep preparing benchmark inputs and non-GPU paths without changing system files or adding a proprietary runtime dependency — direct import here currently needs CUDA 12 shared libraries.

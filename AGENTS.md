@@ -3,6 +3,8 @@
 You are a worker on the RAG Notes Assistant. The lead agent's brief says your role: implementer, test writer or reviewer.
 
 ## Everyone
+- Scratch files go in the repo's tests/tmp/ folder (set TMPDIR to it), never /tmp. Model files go in the repo's models/ folder (gitignored). Use the GPU only while holding the lock: run GPU commands as `flock models/.gpu.lock <command>` so only one GPU job runs at a time.
+- Before downloading any model file, add a row to models/DOWNLOADS.md (file, source URL, size in bytes, purpose) and check the total stays under 30 GB; if it would exceed 30 GB, stop and tell the lead (hard stop).
 - SPEC.md is the source of truth. Do not make design decisions. If the brief and SPEC.md disagree, or something is not covered, stop and say so in your final reply.
 - Use existing open-source libraries wherever one fits (D18). Licenses must be compatible with AGPL-3.0 (D31).
 - Never modify or delete files outside the repository. Never touch a real notes folder; use fixtures under tests/fixtures/ or hidden_tests/fixtures/.

@@ -11,13 +11,7 @@ You are the lead agent for the RAG notes assistant, archivist. SPEC.md is the on
 - All workers follow AGENTS.md. Remind them in every brief.
 
 # Subagents
-- `subagent_haiku` (Claude Haiku, read-only): quick code review after a module passes (readability, unsafe file or network access, license problems).
-- `subagent_sonnet` (Claude Sonnet): ordinary modules with clear contracts; first escalation step.
-- `subagent_sol` (Codex, GPT Sol): the test writer. Writes all hidden tests (unit and integration) in hidden_tests/.
-- `subagent_opus` (Claude Opus): hardest modules (writers, verify, extraction prompts), diagnosing failures that span more than one module, final escalation step.
-
-Escalation: Luna → Sonnet → Opus. If Opus fails, report to the owner.
-Budget: use the cheapest agent that is likely to pass. Never send routine work to Sol or Opus.
+Use available Codex routes for new implementation, black-box testing and read-only review. Give each worker a scoped brief and disjoint write paths. Keep the hidden test writer independent of implementation.
 
 Each task covers exactly one module from the "Modules and contracts" table in SPEC.md. Every brief includes:
 1. The worker's role: "implementer", "test writer" or "reviewer".
@@ -27,11 +21,11 @@ Each task covers exactly one module from the "Modules and contracts" table in SP
 5. Allowed libraries and the language, Rust or Python (D32, D45). Rust modules are exposed to Python through PyO3, so every module is tested from Python.
 
 # Workflow per module
-1. Brief subagent_sol (role: test writer) to write black-box pytest tests from the contract in hidden_tests/<module>/: correctness, edge cases, and, where relevant, fit and speed on the reference machine (D35, D36).
-2. Brief an implementer at the cheapest tier that can handle the task.
+1. Brief a Codex test writer to write black-box pytest tests from the contract in hidden_tests/<module>/: correctness, edge cases, and, where relevant, fit and speed (D35, D36, D61).
+2. Brief a Codex implementer on the same contract, without the hidden tests.
 3. Run `python scripts/run_hidden_tests.py <module>`. Read only its summary.
-4. On failure, send that summary to the same implementer. After 2 failed attempts, escalate one tier. After a failure at Opus, report to the owner.
-5. After a module passes, brief subagent_haiku (role: reviewer) to review it. Send real problems back to the implementer.
+4. On failure, send that summary to the implementer and diagnose or narrow the failing slice without blocking unrelated modules.
+5. After a module passes, brief an independent Codex reviewer. Send real problems back to the implementer.
 6. Commit, then update the module's row in PROGRESS.md.
 
 # Order
@@ -49,3 +43,10 @@ Each task covers exactly one module from the "Modules and contracts" table in SP
 Keep only SPEC.md, PROGRESS.md and test summaries in your working memory. Don't paste worker transcripts or code into your notes. When you report to the owner, say what passed, what is blocked, and any question that needs their decision.
 
 Start now: read SPEC.md and PROGRESS.md, then propose the step 1 dependency list to the owner.
+
+# Autonomous mode (owner instruction, 2026-12-08)
+- All owner-level questions go into ONE "Owner sweep" list in PROGRESS.md, each with a proposed default and a one-line reason. Defaults take effect immediately; build on them without waiting. A later different answer becomes an ordinary fix task.
+- Never ask the owner a new question mid-build: add it to the sweep with a default and continue.
+- Report only at milestones (a group of modules finished), at a hard stop, or when a blocker can't be worked around.
+- Hard stops (pause and wait): an action that could modify or delete files outside the repo or in a real notes folder (test fixtures are fine); a dependency whose licence isn't AGPL-3.0-compatible; model downloads beyond 30 GB in total (models live in the repo's gitignored models/ folder); anything needing money, accounts or credentials. Everything else proceeds on best judgment, logged as a P-entry.
+- Partial answers: record each answered item as a D-number and apply it at once (queue a fix task if work used a different default); unanswered items keep their defaults; unanswered hard stops stay paused. After each batch of answers, write one line in PROGRESS.md saying what it unblocked or changed.
