@@ -51,6 +51,8 @@ features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# tests/tmp holds scratch files (TMPDIR), including symlink loops from scan tests.
+norecursedirs = [".*", "*.egg", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "tmp"]
 
 [tool.ruff]
 line-length = 88
