@@ -51,6 +51,9 @@ PASSAGES = (
         ("(**bold**) **a _nested_ word**", "(bold) a nested word"),
         ("*alpha **beta*** gamma", "alpha beta gamma"),
         ("***alpha** beta* gamma", "alpha beta gamma"),
+        ("**alpha *beta*** gamma", "alpha beta gamma"),
+        ("_alpha __beta___ gamma", "alpha beta gamma"),
+        ("`f_ile *x*` snake_case_word", "f_ile *x* snake_case_word"),
         ("_**alpha beta**_ gamma", "alpha beta gamma"),
         ("__alpha ___f_ile_____ gamma", "alpha f_ile gamma"),
         ("***alpha** beta", "*alpha beta"),
@@ -118,6 +121,8 @@ def test_normalize_type_error():
         ("the f_ile name", "the **f_ile** name", True),
         ("alpha f_ile gamma", "*alpha **f_ile*** gamma", True),
         ("the literal code", "the `**literal**` code", False),
+        ("alpha beta gamma", "*alpha **beta*** gamma", True),
+        ("alpha beta gamma", "`` alpha `beta` gamma ``", False),
     ],
 )
 def test_quote_matches(quote, text, expected):
@@ -207,6 +212,9 @@ def test_check_claim_support_check():
     "text",
     [
         "Dr. A. B. Grimble gave the quest.",
+        "J. R. R. Tolkien gave the quest.",
+        "The reward was 3.5 gold.",
+        "Mr. J. Smith, Jr. walked 3.5 km to the U.S. border.",
         "The reward was 3.14 gold, i.e. a small sum.",
         "At 9 a.m. Grimble gave the quest.",
         "The Ph.D. candidate gave the quest... and then left.",
@@ -224,6 +232,8 @@ def test_check_claim_accepts_one_sentence_with_internal_periods(text):
         " \n\u00a0",
         "Grimble gave the quest. The party left.",
         '"Grimble gave the quest!" The party left.',
+        "Did Grimble give the quest? Yes.",
+        "Grimble gave the quest.\nThe party left.",
         "**Grimble gave the quest.** **The party left.**",
         "任务开始了。队伍出发了。",
     ],
