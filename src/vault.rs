@@ -150,14 +150,6 @@ fn split_relative(path: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-fn join_relative(root: &Path, parts: &[&str]) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for part in parts {
-        out.push(part);
-    }
-    out
-}
-
 fn is_missing(err: &io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
@@ -418,35 +410,94 @@ enum Probe {
     Unreadable,
 }
 
-/// Decide whether `rel` is (still) a source and, if so, measure it.
-fn probe_source(root: &Path, rel: &str, manifest: &Manifest) -> Probe {
+/// NFC normaliser supplied by the caller (Python's `unicodedata`).
+pub type Nfc<'a> = &'a dyn Fn(&str) -> String;
+
+/// A sibling of `dir` whose (non-ASCII) name normalises to `name`.
+fn find_nfc_sibling(dir: &Path, name: &str, nfc: Nfc) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let file_name = entry.file_name();
+        let text = file_name.to_str()?;
+        (!text.is_ascii() && nfc(text) == name).then(|| entry.path())
+    })
+}
+
+/// Locate an NFC root-relative path on disk (P-30). Each component is tried
+/// literally first; if absent, a sibling whose name normalises to the same
+/// NFC string is used (e.g. a decomposed name). Returns the on-disk path and
+/// the file type (symlinks not followed) of every component.
+fn resolve_on_disk(
+    root: &Path,
+    parts: &[&str],
+    nfc: Nfc,
+) -> io::Result<(PathBuf, Vec<fs::FileType>)> {
+    let mut current = root.to_path_buf();
+    let mut types = Vec::with_capacity(parts.len());
+    for part in parts {
+        let literal = current.join(part);
+        let (path, meta) = match fs::symlink_metadata(&literal) {
+            Ok(meta) => (literal, meta),
+            Err(err) if is_missing(&err) && !part.is_ascii() => {
+                match find_nfc_sibling(&current, part, nfc) {
+                    Some(path) => {
+                        let meta = fs::symlink_metadata(&path)?;
+                        (path, meta)
+                    }
+                    None => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        types.push(meta.file_type());
+        current = path;
+    }
+    Ok((current, types))
+}
+
+/// True if a component is excluded by the hidden-path rules (P-9, D57).
+fn is_excluded_component(name: &str, include_hidden: bool) -> bool {
+    name == APP_DIR || (!include_hidden && name.starts_with('.'))
+}
+
+/// Decide whether `rel` is (still) a source under the scan rules (P-28) and,
+/// if so, measure it.
+fn probe_source(
+    root: &Path,
+    rel: &str,
+    manifest: &Manifest,
+    include_hidden: bool,
+    nfc: Nfc,
+) -> Probe {
     let Some(parts) = split_relative(rel) else {
         return Probe::NotSource;
     };
     let Some(last) = parts.last() else {
         return Probe::NotSource;
     };
-    if parts.contains(&APP_DIR) || manifest.contains_key(rel) {
+    if parts
+        .iter()
+        .any(|p| is_excluded_component(p, include_hidden))
+        || manifest.contains_key(rel)
+        || !has_source_extension(Path::new(last))
+    {
         return Probe::NotSource;
     }
-    if !has_source_extension(Path::new(last)) {
-        return Probe::NotSource;
-    }
-    // Every folder on the way must be a real folder, not a symlink (D57).
-    let mut current = root.to_path_buf();
-    for (i, part) in parts.iter().enumerate() {
-        current.push(part);
-        let is_last = i + 1 == parts.len();
-        match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                let ft = meta.file_type();
-                let ok = if is_last { ft.is_file() } else { ft.is_dir() };
-                if !ok {
-                    return Probe::NotSource;
-                }
-            }
-            Err(err) if is_missing(&err) => return Probe::NotSource,
-            Err(_) => return Probe::Unreadable,
+    let (current, types) = match resolve_on_disk(root, &parts, nfc) {
+        Ok(found) => found,
+        Err(err) if is_missing(&err) => return Probe::NotSource,
+        Err(_) => return Probe::Unreadable,
+    };
+    // Every folder on the way must be a real folder and the file a regular
+    // file; symlinks are never sources (D57).
+    let last_index = types.len() - 1;
+    for (i, ft) in types.iter().enumerate() {
+        let ok = if i == last_index {
+            ft.is_file()
+        } else {
+            ft.is_dir()
+        };
+        if !ok {
+            return Probe::NotSource;
         }
     }
     let mut file = match File::open(&current) {
@@ -475,19 +526,29 @@ fn probe_source(root: &Path, rel: &str, manifest: &Manifest) -> Probe {
     }
 }
 
-/// Update the state record for `paths` after a successful sync.
+/// Update the state record after a successful sync.
 ///
-/// An existing source is recorded; a path that is no longer a source is
-/// removed; an unreadable source keeps its old record. Other paths are left
-/// alone.
-pub fn commit_state(root: &Path, paths: &[String], state_path: &Path) -> Result<(), CoreError> {
+/// Each entry is `(NFC path, expected hash)`. An existing source is recorded,
+/// unless an expected hash is given and the current content differs (P-27);
+/// a path that is no longer a source is removed; an unreadable source keeps
+/// its old record. Other paths are left alone. The state file is always
+/// written (P-29), but never over a corrupt one.
+pub fn commit_state(
+    root: &Path,
+    entries: &[(String, Option<String>)],
+    state_path: &Path,
+    include_hidden: bool,
+    nfc: Nfc,
+) -> Result<(), CoreError> {
     check_root(root)?;
     let manifest = load_manifest(root)?;
     let mut files = load_state(state_path)?.unwrap_or_default();
-    for rel in paths {
-        match probe_source(root, rel, &manifest) {
+    for (rel, expected) in entries {
+        match probe_source(root, rel, &manifest, include_hidden, nfc) {
             Probe::Source(record) => {
-                files.insert(rel.clone(), record);
+                if expected.as_ref().is_none_or(|h| *h == record.hash) {
+                    files.insert(rel.clone(), record);
+                }
             }
             Probe::NotSource => {
                 files.remove(rel);
@@ -515,26 +576,6 @@ struct Candidate {
     mtime_ns: i64,
 }
 
-/// Result of the first, read-only phase: files found on disk plus the
-/// manifest and state. Paths still need NFC normalisation.
-pub struct Prepared {
-    root: PathBuf,
-    manifest: Manifest,
-    state: Option<State>,
-    candidates: Vec<Candidate>,
-    errors: Vec<(String, String)>,
-}
-
-impl Prepared {
-    /// Every walked path that the caller must normalise to NFC.
-    pub fn paths_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        self.candidates
-            .iter_mut()
-            .map(|c| &mut c.rel)
-            .chain(self.errors.iter_mut().map(|e| &mut e.0))
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct ScanOutput {
     pub new: Vec<String>,
@@ -547,30 +588,16 @@ pub struct ScanOutput {
     pub stale: bool,
 }
 
-/// Phase 1: load manifest and state, walk the folder. Reads only.
-pub fn prepare(
-    root: &Path,
-    state_path: &Path,
-    include_hidden: bool,
-) -> Result<Prepared, CoreError> {
-    check_root(root)?;
-    let manifest = load_manifest(root)?;
-    let state = load_state(state_path)?;
-
+/// Walk the folder; returns source candidates and walk errors, with NFC paths.
+fn walk(root: &Path, include_hidden: bool, nfc: Nfc) -> (Vec<Candidate>, Vec<(String, String)>) {
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name == APP_DIR {
-                return false;
-            }
-            include_hidden || !name.starts_with('.')
+            entry.depth() == 0
+                || !is_excluded_component(&entry.file_name().to_string_lossy(), include_hidden)
         });
     for item in walker {
         let entry = match item {
@@ -584,7 +611,7 @@ pub fn prepare(
                     Some(io_err) => io_err.to_string(),
                     None => err.to_string(),
                 };
-                errors.push((rel, msg));
+                errors.push((nfc(&rel), msg));
                 continue;
             }
         };
@@ -597,11 +624,12 @@ pub fn prepare(
         }
         let Some(rel) = relative_string(root, entry.path()) else {
             errors.push((
-                relative_lossy(root, entry.path()),
+                nfc(&relative_lossy(root, entry.path())),
                 "file name is not valid UTF-8".to_string(),
             ));
             continue;
         };
+        let rel = nfc(&rel);
         // Same call as commit_state's probe, so size/mtime always agree.
         match fs::symlink_metadata(entry.path()) {
             Ok(meta) => candidates.push(Candidate {
@@ -613,13 +641,7 @@ pub fn prepare(
             Err(err) => errors.push((rel, err.to_string())),
         }
     }
-    Ok(Prepared {
-        root: root.to_path_buf(),
-        manifest,
-        state,
-        candidates,
-        errors,
-    })
+    (candidates, errors)
 }
 
 /// True if `path` equals an error path or lies inside one (an unreadable
@@ -632,28 +654,28 @@ fn covered_by_error(path: &str, error_paths: &BTreeSet<String>) -> bool {
     })
 }
 
-fn source_exists(root: &Path, rel: &str) -> bool {
+/// Any file or folder, source or not (P-33); the root always exists.
+fn source_exists(root: &Path, rel: &str, nfc: Nfc) -> bool {
     let Some(parts) = split_relative(rel) else {
         return false;
     };
-    if parts.is_empty() {
-        return true;
-    }
-    match fs::symlink_metadata(join_relative(root, &parts)) {
+    match resolve_on_disk(root, &parts, nfc) {
         Ok(_) => true,
         Err(err) => !is_missing(&err), // unknown: assume it still exists
     }
 }
 
-/// Phase 2: compare against state and manifest. Reads only.
-pub fn finish(prepared: Prepared) -> ScanOutput {
-    let Prepared {
-        root,
-        manifest,
-        state,
-        candidates,
-        errors: walk_errors,
-    } = prepared;
+/// Compare the folder with the state record and manifest. Reads only.
+pub fn scan(
+    root: &Path,
+    state_path: &Path,
+    include_hidden: bool,
+    nfc: Nfc,
+) -> Result<ScanOutput, CoreError> {
+    check_root(root)?;
+    let manifest = load_manifest(root)?;
+    let state = load_state(state_path)?;
+    let (candidates, walk_errors) = walk(root, include_hidden, nfc);
     let empty_state = State::new();
     let records = state.as_ref().unwrap_or(&empty_state);
 
@@ -710,20 +732,19 @@ pub fn finish(prepared: Prepared) -> ScanOutput {
     let mut missing = BTreeSet::new();
     let mut edited = BTreeSet::new();
     for (path, rec) in &manifest {
-        if !rec.sources.is_empty() && !rec.sources.iter().any(|s| source_exists(&root, s)) {
+        if !rec.sources.is_empty() && !rec.sources.iter().any(|s| source_exists(root, s, nfc)) {
             orphaned.insert(path.clone());
             continue;
         }
         let parts = split_relative(path).unwrap_or_default();
-        let abs = join_relative(&root, &parts);
-        match fs::symlink_metadata(&abs) {
+        match resolve_on_disk(root, &parts, nfc) {
             Err(err) if is_missing(&err) => {
                 missing.insert(path.clone());
             }
             Err(err) => {
                 errors.entry(path.clone()).or_insert(err.to_string());
             }
-            Ok(_) => match hash_path(&abs) {
+            Ok((abs, _)) => match hash_path(&abs) {
                 Ok(hash) if hash != rec.hash => {
                     edited.insert(path.clone());
                 }
@@ -766,7 +787,7 @@ pub fn finish(prepared: Prepared) -> ScanOutput {
             && out.edited.is_empty()
             && out.missing.is_empty());
     out.errors = errors.into_iter().collect();
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -789,6 +810,10 @@ mod tests {
         assert!(!has_archivist_marker(&prefix[..]).unwrap());
         let body = b"---\ntitle: x\n---\narchivist: companion\n";
         assert!(!has_archivist_marker(&body[..]).unwrap());
+        let bom_empty = b"\xef\xbb\xbf---\r\narchivist:\r\n---\r\n";
+        assert!(has_archivist_marker(&bom_empty[..]).unwrap());
+        let indented = b"---\n archivist: x\n---\n";
+        assert!(!has_archivist_marker(&indented[..]).unwrap());
     }
 
     #[test]

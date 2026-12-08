@@ -81,15 +81,31 @@ fn save_manifest(py: Python<'_>, root: PathBuf, rows: Vec<ManifestRow>) -> PyRes
     Ok(())
 }
 
-/// Record the current state of `paths` (already NFC) in the state file.
+/// NFC normalisation through Python's `unicodedata` (no approved Rust crate).
+/// Safe to call while detached: it reattaches only for non-ASCII text.
+fn py_nfc(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    Python::attach(|py| -> PyResult<String> {
+        py.import("unicodedata")?
+            .getattr("normalize")?
+            .call1(("NFC", text))?
+            .extract()
+    })
+    .unwrap_or_else(|_| text.to_owned())
+}
+
+/// Record the state of `entries` = [(NFC path, expected hash or None)].
 #[pyfunction]
 fn commit_state(
     py: Python<'_>,
     root: PathBuf,
-    paths: Vec<String>,
+    entries: Vec<(String, Option<String>)>,
     state_path: PathBuf,
+    include_hidden: bool,
 ) -> PyResult<()> {
-    py.detach(|| vault::commit_state(&root, &paths, &state_path))?;
+    py.detach(|| vault::commit_state(&root, &entries, &state_path, include_hidden, &py_nfc))?;
     Ok(())
 }
 
@@ -113,15 +129,7 @@ fn scan(
     state_path: PathBuf,
     include_hidden: bool,
 ) -> PyResult<ScanTuple> {
-    let mut prepared = py.detach(|| vault::prepare(&root, &state_path, include_hidden))?;
-    // NFC normalisation through Python's unicodedata (no approved Rust crate).
-    let normalize = py.import("unicodedata")?.getattr("normalize")?;
-    for path in prepared.paths_mut() {
-        if !path.is_ascii() {
-            *path = normalize.call1(("NFC", path.as_str()))?.extract()?;
-        }
-    }
-    let out = py.detach(|| vault::finish(prepared));
+    let out = py.detach(|| vault::scan(&root, &state_path, include_hidden, &py_nfc))?;
     Ok((
         out.new,
         out.changed,

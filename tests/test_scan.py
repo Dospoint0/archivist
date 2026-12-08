@@ -170,6 +170,9 @@ def test_generated_files_are_not_sources(vault: Path, state: Path) -> None:
     write(vault, "note.md", "plain\n")
     write(vault, "gen.md", MARKER)
     write(vault, "gen_crlf.MD", MARKER.replace("\n", "\r\n"))
+    write(vault, "gen_bom.md", "\ufeff" + MARKER)
+    write(vault, "gen_empty.md", "---\narchivist:\n---\n")
+    write(vault, "indented.md", "---\n  archivist: companion\n---\n")
     write(vault, "not_closed.md", "---\narchivist: companion\nno end\n")
     write(vault, "nested.md", "---\nmeta:\n  archivist: x\n---\n")
     write(vault, "late.md", "\n---\narchivist: companion\n---\n")
@@ -180,7 +183,7 @@ def test_generated_files_are_not_sources(vault: Path, state: Path) -> None:
     m.save()
     check(
         scan(vault, state_path=state).new,
-        ("late.md", "marker.txt", "nested.md", "not_closed.md", "note.md"),
+        ("indented.md", "late.md", "marker.txt", "nested.md", "not_closed.md", "note.md"),
         "new",
     )
 
@@ -276,8 +279,94 @@ def test_commit_leaves_other_paths_alone(vault: Path, state: Path) -> None:
 def test_commit_ignores_non_sources(vault: Path, state: Path) -> None:
     write(vault, "a.docx")
     write(vault, ".archivist/x.md")
-    commit_state(vault, ["a.docx", ".archivist/x.md", "nope.md", "../x.md"], state_path=state)
+    write(vault, "gen.md", "\ufeff" + MARKER.replace("\n", "\r\n"))
+    write(vault, "real.md")
+    (vault / "link.md").symlink_to(vault / "real.md")
+    (vault / "linkdir").symlink_to(vault, target_is_directory=True)
+    commit_state(
+        vault,
+        ["a.docx", ".archivist/x.md", "nope.md", "gen.md", "link.md", "linkdir/real.md"],
+        state_path=state,
+    )
     check(json.loads(state.read_text())["files"], {}, "state files")
+
+
+@pytest.mark.parametrize(
+    "bad", ["/abs.md", "../x.md", "a/../b.md", "a\\b.md", "./a.md", "a//b.md", "a/./b.md", ""]
+)
+def test_commit_rejects_malformed_paths(vault: Path, state: Path, bad: str) -> None:
+    write(vault, "a.md")
+    with pytest.raises(ArchivistError):
+        commit_state(vault, ["a.md", bad], state_path=state)
+    with pytest.raises(ArchivistError):
+        commit_state(vault, {bad: sha(b"x")}, state_path=state)
+    assert not state.exists(), f"state written despite malformed path {bad!r}"
+
+
+def test_commit_hidden_follows_include_hidden(vault: Path, state: Path) -> None:
+    write(vault, ".h.md")
+    write(vault, ".obsidian/n.md")
+    commit_state(vault, [".h.md", ".obsidian/n.md"], state_path=state)
+    check(json.loads(state.read_text())["files"], {}, "state without include_hidden")
+    commit_state(vault, [".h.md", ".obsidian/n.md"], state_path=state, include_hidden=True)
+    check(
+        sorted(json.loads(state.read_text())["files"]),
+        [".h.md", ".obsidian/n.md"],
+        "state with include_hidden",
+    )
+    result = scan(vault, state_path=state, include_hidden=True)
+    check(result.stale, False, "stale with include_hidden")
+    # without include_hidden the records are no longer sources -> deleted
+    check(scan(vault, state_path=state).deleted, (".h.md", ".obsidian/n.md"), "deleted")
+    commit_state(vault, [".h.md"], state_path=state)
+    check(sorted(json.loads(state.read_text())["files"]), [".obsidian/n.md"], "after removal")
+
+
+def test_commit_with_expected_hashes(vault: Path, state: Path) -> None:
+    write(vault, "a.md", "v1")
+    write(vault, "b.md", "v1")
+    write(vault, "c.md", "v1")
+    commit_state(vault, {"a.md": sha(b"v1"), "b.md": sha(b"v1")}, state_path=state)
+    check(scan(vault, state_path=state).new, ("c.md",), "new after first commit")
+    # the sync processed v1, but the user edited b.md and c.md meanwhile
+    write(vault, "b.md", "v2, edited during sync")
+    write(vault, "c.md", "v2, edited during sync")
+    commit_state(
+        vault, {"b.md": sha(b"v1"), "c.md": sha(b"v1"), "a.md": sha(b"v1")}, state_path=state
+    )
+    result = scan(vault, state_path=state)
+    check(result.changed, ("b.md",), "changed (old record kept)")
+    check(result.new, ("c.md",), "new (absence kept)")
+    commit_state(vault, {"b.md": hash_file(vault / "b.md")}, state_path=state)
+    check(scan(vault, state_path=state).changed, (), "changed after matching commit")
+    # a vanished path is removed even with an expected hash
+    (vault / "a.md").unlink()
+    commit_state(vault, {"a.md": sha(b"v1")}, state_path=state)
+    check(sorted(json.loads(state.read_text())["files"]), ["b.md"], "state files")
+
+
+def test_nfd_names_found_by_nfc_path(vault: Path, state: Path) -> None:
+    nfc = unicodedata.normalize("NFC", "Ångström/café.md")
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd
+    write(vault, nfd, "note")
+    gen_nfc = unicodedata.normalize("NFC", "Ångström/café.md.md")
+    write(vault, unicodedata.normalize("NFD", gen_nfc), MARKER + "edited\n")
+    names = os.listdir(vault)
+    if unicodedata.normalize("NFD", "Ångström") not in names:
+        pytest.skip("file system normalises names")
+    result = scan(vault, state_path=state)
+    check(result.new, (nfc,), "new")
+    commit_state(vault, {nfc: sha(b"note")}, state_path=state)
+    check(sorted(json.loads(state.read_text())["files"]), [nfc], "state files")
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path=gen_nfc, kind="companion", hash=sha(MARKER.encode()), sources=(nfc,)))
+    m.save()
+    result = scan(vault, state_path=state)
+    check(result.missing, (), "missing")
+    check(result.orphaned, (), "orphaned")
+    check(result.edited, (gen_nfc,), "edited")
+    check(result.new, (), "new")
 
 
 def test_corrupt_state_raises(vault: Path, state: Path) -> None:
@@ -343,7 +432,13 @@ def test_manifest_roundtrip(vault: Path) -> None:
     [
         "{oops",
         '{"version": 2, "files": {}}',
+        '{"version": "1", "files": {}}',
+        '{"version": null, "files": {}}',
+        '{"version": 1.0, "files": {}}',
+        '{"version": true, "files": {}}',
         '{"files": {}}',
+        '{"version": 1, "files": {}, "extra": 1}',
+        '{"version": 1, "files": {"a.md": {"kind": "entity", "hash": "x", "sources": [], "z": 1}}}',
         '{"version": 1, "files": {"a.md": {"kind": "bogus", "hash": "x", "sources": []}}}',
         '{"version": 1, "files": {"a.md": {"kind": "entity"}}}',
         '{"version": 1, "files": {"../a.md": {"kind": "entity", "hash": "x", "sources": []}}}',

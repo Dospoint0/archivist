@@ -11,7 +11,7 @@ import hashlib
 import os
 import pathlib
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Literal
 
@@ -124,7 +124,11 @@ def hash_file(path: str | os.PathLike) -> str:
 def default_state_path(root: str | os.PathLike) -> pathlib.Path:
     """`<user data dir>/vaults/<sha256 of resolved root>/state.json` (D22, D53)."""
     resolved = _root(root).resolve()
-    digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()
+    # P-32: SHA-256 of str(resolved root) as UTF-8 (surrogateescape keeps
+    # undecodable POSIX names hashable; identical for every valid name).
+    digest = hashlib.sha256(
+        str(resolved).encode("utf-8", "surrogateescape")
+    ).hexdigest()
     base = pathlib.Path(platformdirs.user_data_dir("archivist"))
     return base / "vaults" / digest / "state.json"
 
@@ -162,20 +166,53 @@ def scan(
     )
 
 
+def _commit_path(path: str) -> str:
+    """NFC form of a path given to commit_state; malformed ones raise (P-28)."""
+    if not isinstance(path, str):
+        raise TypeError(f"path must be a string, got {type(path).__name__}")
+    path = unicodedata.normalize("NFC", path)
+    parts = path.split("/")
+    if (
+        path == ""
+        or "\\" in path
+        or "\0" in path
+        or path.startswith("/")
+        or pathlib.PureWindowsPath(path).drive
+        or any(p in ("", ".", "..") for p in parts)
+    ):
+        raise ArchivistError(f"malformed vault-relative path: {path!r}")
+    return path
+
+
 def commit_state(
     root: str | os.PathLike,
-    paths: Iterable[str],
+    paths: Iterable[str] | Mapping[str, str],
     *,
     state_path: str | os.PathLike | None = None,
+    include_hidden: bool = False,
 ) -> None:
-    """Record size, mtime and hash of the given sources; drop non-sources."""
+    """Record size, mtime and hash of the given sources; drop non-sources.
+
+    With a mapping `{path: hash}`, a path whose current content hash differs
+    from the given hash keeps its old record (P-27).
+    """
     if isinstance(paths, (str, bytes)):
         raise TypeError("paths must be an iterable of path strings, not a string")
     root_path = _root(root)
-    normalised = sorted({unicodedata.normalize("NFC", p) for p in paths})
+    expected: dict[str, str | None] = {}
+    if isinstance(paths, Mapping):
+        for path, hash_ in paths.items():
+            if not isinstance(hash_, str):
+                raise TypeError(f"hash for {path!r} must be a string")
+            expected[_commit_path(path)] = hash_
+    else:
+        for path in paths:
+            expected[_commit_path(path)] = None
     state = _state_path(root_path, state_path)
     with _core_errors():
-        _core.commit_state(str(root_path), normalised, str(state))
+        _core.commit_state(
+            str(root_path), sorted(expected.items()), str(state), bool(include_hidden)
+        )
 
 
 class Manifest:
