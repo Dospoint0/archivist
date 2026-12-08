@@ -18,3 +18,7 @@ models/
 
 # Test notes generated at runtime
 tests/tmp/
+
+# Repo-local toolchains and caches
+.python/
+.uv-cache/

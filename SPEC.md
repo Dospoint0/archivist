@@ -74,6 +74,24 @@ A local assistant that answers questions about a folder of personal notes, built
 | D51 | Typed objects (D47) are pydantic v2 models. | Owner-approved library (D18). |
 | D52 | File hashing uses SHA-256 (Rust sha2 crate). The scan uses the Rust walkdir crate and serde + serde_json. | Owner-approved libraries (D18, D45). |
 | D53 | The OS app-data folder (D22) is located with Python platformdirs. | Owner-approved library; one side decides the path, so Rust and Python never disagree. |
+| D54 | The app is named Archivist. Its hidden folder inside the notes folder is .archivist/. | Owner decision. |
+| D55 | The manifest lives at <notes>/.archivist/manifest.json (SCAN-1). | Travels with the notes. |
+| D56 | A file counts as changed only when its content differs; touching it without an edit does not count (SCAN-4). How it is detected cheaply (e.g. size and mtime first, hash only when they differ) is an implementation choice. | Sync services rewrite mtimes; avoids needless reconversion. |
+| D57 | Hidden files and folders are skipped by default; a user setting includes them. Links to other locations (symlinks) are never followed (SCAN-8). | Skips .obsidian, .git etc.; avoids loops and leaving the notes folder. |
+| D58 | Users may edit generated files to correct them (SCAN-10). The header warning reads: "App-owned file. You may correct it; your corrections are kept, but the app may rewrite other parts." This replaces the do-not-edit warning of D11/D15. Edits are corrections: they are recorded in the manifest and reapplied whenever the file is regenerated (e.g. a removed wrong association, such as Grimble the place tagged as Grimble the NPC, never comes back), and entity extraction treats them as known corrections. If an edit breaks the file's structure (header, required sections), the app repairs the structure, keeps the user's content where possible, and reports each repair. | Users fix mistakes where they see them; fixes survive regeneration. |
+| D59 | Deleted generated files are recreated on the next sync (SCAN-11). | The app owns these files. |
+| D60 | Name collisions (X-8): a generated file is never skipped. Underscores are added until the name is free (_Grimble.md, then __Grimble.md), and the actual name is recorded in the manifest so links resolve to it. The first run and the docs warn users not to start their own file names with an underscore. | Every source gets its generated files; user files are never overwritten. |
+| D61 | No testing on a real RTX 3050 (amends D35). Fit tests enforce a 4 GB VRAM budget, measured as actual GPU memory in use, on the development machine (RTX 4070 laptop, 8 GB). Speed tests only compare configurations against each other. GPU tests are parked until the NVIDIA driver works (Q-C). | Reference-class budget without reference hardware. |
+| D62 | PDF text extraction uses PyMuPDF (Q-D). | Owner choice; AGPL-compatible. |
+| D63 | Audio: pywhispercpp (whisper.cpp) and faster-whisper are benchmarked on test audio. The more accurate (word error rate) wins; at equal accuracy, the faster. This overrides D27/D34's ggml preference for audio (Q-D). | Accuracy first (D36). |
+| D64 | The project is pinned to Python 3.12 (supersedes D50) and uses the official llama-cpp-python CUDA wheels (Q-D). | Official prebuilt CUDA wheels exist for 3.12. |
+| D65 | The 2 GB per-model cap of D5 is a soft guideline, not a rule. What matters is that each active model fits fully in GPU memory (weights + vision part + working memory) within the budget (Q-F). | Fit, not file size, decides speed (D36). |
+| D66 | A smaller model set for machines without a GPU is deferred to a later update and not built now (Q-F). | Focus on the target hardware. |
+| D67 | The scan and handwriting model is chosen by benchmark: accuracy first, then speed. The answer model and dedicated vision or OCR models compete equally; using fewer models is not a goal (Q-F). | Accuracy first (D36). |
+| D68 | Every user Markdown note gets a companion (note.md → note.md.md) that holds its links; the user's note is never edited (resolves D8 vs D9, WRT-5). | Links for plain notes without touching user files. |
+| D69 | D24 applies only to links that name an entity. Citations and source links may point to user files (WRT-3, WRT-4). | Citations must reach the exact source. |
+| D70 | While answering, the embedding model and reranker stay loaded alongside the answer model. One-model-at-a-time (D41) still applies during ingest (CAT-13). | Every question needs all three. |
+| D71 | A Summarizer module makes the model call for folder summaries; Writers only write files (ENT-6, WRT-7). | One module per model call; Writers stay model-free. |
 
 ## System overview
 
@@ -107,9 +125,10 @@ Sync turns every source into Markdown the index can read, writes link files, and
 | Scanned PDF, image, handwriting | Vision-language model via llama.cpp | Companion |
 | Audio | whisper.cpp | Companion with timestamps |
 
-**Generated files** — every one carries a YAML header (source hash, model, date), a do-not-edit warning, and an entry in the manifest (D11, D15):
+**Generated files** — every one carries a YAML header (source hash, model, date), the app-owned-file warning of D58 (users may correct generated files; corrections are kept), and an entry in the manifest (D11, D15, D58):
 
-- Companion: source name + .md, next to the source (session3.m4a.md).
+- Companion: source name + .md, next to the source (session3.m4a.md). User Markdown notes get one too, holding their links (note.md.md, D68).
+- Name collisions add underscores until the name is free; the manifest records the actual name (D60).
 - Entity page: _Entity.md, with a status line and a chronological Mentions section; links to the user's own note for that entity if one exists (D19, D20).
 - Folder summary: foldername.md, or _foldername.md if taken (D7, D14).
 - _aliases.md per directory; the one generated file the user may edit (D23, D25, D30).
@@ -162,11 +181,12 @@ Each stage in the overview is its own module with its own black-box tests (D43).
 | --- | --- | --- | --- |
 | Scan and manifest | Rust | Notes folder, manifest | List of new, changed, deleted and orphaned files; staleness flag |
 | Model probe | Python + catalog | Hardware info, model catalog | Chosen model per task |
-| Audio converter | Python (whisper.cpp) | Audio file | Companion .md with timestamps and YAML header |
+| Audio converter | Python (whisper.cpp or faster-whisper, D63) | Audio file | Companion .md with timestamps and YAML header |
 | Image and scan converter | Python (llama.cpp VLM) | Image or scanned PDF | Companion .md with YAML header |
-| PDF text converter | Python or Rust | PDF with text layer | Companion .md with page markers |
+| PDF text converter | Python (PyMuPDF, D62) | PDF with text layer | Companion .md with page markers |
 | Entity extraction | Python (llama.cpp) | Text of a note or companion | Entities, aliases and dated facts with sources |
-| Writers | Rust where it speeds things up | Extraction output, manifest | Entity pages, folder summaries, _aliases.md, wikilinks; manifest updated |
+| Summarizer | Python (llama.cpp) | A folder's contents | Folder summary text, passed to Writers (D71) |
+| Writers | Rust where it speeds things up | Extraction output, folder summaries, manifest | Entity pages, folder summaries, _aliases.md, wikilinks; manifest updated |
 | Index | Python (txtai) | Text files | Updated keyword, vector and graph index |
 | Search | Python (txtai) | Question | Typed list of Passages |
 | Answer | Python (llama.cpp) | Question, Passages | Typed draft Answer |

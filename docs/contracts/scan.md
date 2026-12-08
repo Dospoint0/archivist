@@ -1,0 +1,81 @@
+# Scan and manifest — contract
+
+Module: `archivist.scan` (Python, thin wrapper) over `archivist._core` (Rust, PyO3; D32, D45). Read docs/contracts/common.md first.
+SPEC: D8, D12, D15, D22, D52–D60. Provisional items: P-8 to P-17 in PROGRESS.md.
+
+## Typed objects (pydantic, per common.md)
+
+```python
+ManifestKind = Literal["companion", "entity", "folder_summary", "aliases"]
+
+class ManifestEntry(BaseModel):
+    path: str                      # vault-relative path of the generated file (actual name, D60)
+    kind: ManifestKind
+    hash: str                      # "sha256:<hex>" of the bytes the app last wrote
+    sources: tuple[str, ...] = ()  # vault-relative source files or folders; () = none (e.g. entity pages)
+
+class ScanError(BaseModel):
+    path: str
+    message: str
+
+class ScanResult(BaseModel):
+    new: tuple[str, ...]
+    changed: tuple[str, ...]
+    deleted: tuple[str, ...]
+    orphaned: tuple[str, ...]
+    edited: tuple[str, ...]
+    missing: tuple[str, ...]
+    errors: tuple[ScanError, ...]
+    stale: bool
+```
+
+## Functions and classes
+
+```python
+def hash_file(path: str | os.PathLike) -> str
+def default_state_path(root: str | os.PathLike) -> pathlib.Path
+def scan(root, *, state_path: str | os.PathLike | None = None, include_hidden: bool = False) -> ScanResult
+def commit_state(root, paths: Iterable[str], *, state_path=None) -> None
+
+class Manifest:
+    @classmethod
+    def load(cls, root) -> "Manifest"        # reads <root>/.archivist/manifest.json; missing file -> empty manifest
+    def get(self, path: str) -> ManifestEntry | None
+    def record(self, entry: ManifestEntry) -> None   # insert or replace by path
+    def remove(self, path: str) -> None              # no error if absent
+    def entries(self) -> tuple[ManifestEntry, ...]   # sorted by path
+    def save(self) -> None                           # atomic write; creates <root>/.archivist/ if needed
+```
+
+## Behaviour
+
+**Sources.** A source is a regular file under `root` whose extension (case-insensitive) is one of (P-8):
+text `.md .markdown .txt`; PDF `.pdf`; image `.png .jpg .jpeg .webp .tif .tiff .bmp .gif`; audio `.mp3 .m4a .wav .ogg .oga .opus .flac .aac`. Excluded:
+- any path with a component starting with `.`, unless `include_hidden=True` (D57); `.archivist/` is always excluded, even then (P-9);
+- symlinks, to files or folders; symlinked folders are not traversed (D57);
+- generated files: every path in the manifest, and every `.md` file whose YAML frontmatter (first line `---`, closed by a later `---` line) has a top-level `archivist` key (P-10).
+
+**State record (P-11).** A per-notes-folder record of each source's size, mtime (ns) and hash, kept outside the notes folder. Default location: `platformdirs.user_data_dir("archivist")/vaults/<sha256 hex of the resolved absolute root path>/state.json` (D22, D53). `commit_state` updates it after a successful sync: for each given path, an existing source is recorded (size, mtime, hash); a path that is no longer a source is removed. Paths not given are left alone. Writes are atomic and create parent folders.
+
+**Lists.**
+- `new`: sources without a state record.
+- `changed`: sources with a record whose content differs (D56). When size and mtime both equal the record, the file is treated as unchanged without hashing (P-12). Touching a file without editing it is not a change.
+- `deleted`: state records whose path is no longer a source.
+- For each manifest entry, in this order (each entry lands in at most one list, P-13):
+  - `orphaned`: `sources` is non-empty and none of them exists on disk (file or folder; the root `""` always exists);
+  - `missing`: the generated file doesn't exist on disk (it will be recreated, D59);
+  - `edited`: the file exists and its hash differs from the manifest hash (a user correction, D58).
+- `errors`: files that can't be read (e.g. permission denied), with a message. They appear in no other list, and scanning continues (P-14).
+
+**Staleness (P-15).** `stale` is true if any of new, changed, deleted, orphaned, missing or edited is non-empty, or no state record exists yet for this root.
+
+**Safety (D8).** `scan` and `hash_file` write nothing anywhere. `commit_state` writes only the state file (plus a temp file next to it). `Manifest.save` writes only `<root>/.archivist/manifest.json` (plus a temp file in the same folder).
+
+**Errors (P-16).** A manifest that isn't valid JSON or has an unknown `version` raises `ManifestError`; a corrupt state file raises `StateError`. A `root` that doesn't exist or isn't a folder raises `ArchivistError`.
+
+## File formats (internal, P-17)
+- Manifest: `{"version": 1, "files": {"<path>": {"kind": "...", "hash": "sha256:...", "sources": ["..."]}}}`, UTF-8 JSON. Writers will extend it later (corrections, D58) with a version bump.
+- State: `{"version": 1, "root": "<abs root>", "files": {"<path>": {"size": int, "mtime_ns": int, "hash": "sha256:..."}}}`. Tests must not build this file by hand; use `commit_state`.
+
+## Libraries
+Rust: pyo3, walkdir, sha2, serde, serde_json (D52); std only otherwise. Python: pydantic, platformdirs, stdlib. Any other dependency: stop and ask the lead.

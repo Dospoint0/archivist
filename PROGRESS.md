@@ -4,42 +4,81 @@ Updated by the lead agent after each module passes.
 
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |
-| Project skeleton | passed; reviewed; not committed | DSH subagent | 2 | 3/3 tests pass. Review fixes applied: Python >=3.11 (txtai), PyO3 0.30.1 (RUSTSEC-2025-0020), LICENSE (AGPL-3.0), maturin >=1.9.3 (PEP 639), single version source in Cargo.toml, test imports `_core`. Open: wheel includes `__pycache__` because there is no git repo; not committed because there is no git repo. |
-| Scan and manifest | blocked: contract (Q-A, Q-D) | | | 11 blocking gaps, SCAN-1..11 |
-| Model catalog and probe | blocked: contract, models (Q-A, Q-F) | | | 13 blocking gaps, CAT-* |
-| PDF text converter | blocked: contract, library (Q-A, Q-D) | | | 4 blocking gaps, PDF-* plus X-3..X-6 |
-| Audio converter | blocked: contract, library (Q-A, Q-D) | | | 5 blocking gaps |
-| Image and scan converter | blocked: contract, model (Q-A, Q-F) | | | 4 blocking gaps; tests limited by D46 |
-| Entity extraction | blocked: contract (Q-A) | | | 9 blocking gaps |
-| Writers | blocked: contract (Q-A) | | | 13 blocking gaps; D8/D9 and D24 contradictions |
-| Index | blocked: contract (Q-A) | | | 7 blocking gaps |
-| Search | blocked: contract (Q-A) | | | 5 blocking gaps |
-| Answer | blocked: contract (Q-A) | | | 6 blocking gaps |
-| Verify | blocked: contract (Q-A) | | | 5 blocking gaps |
-| CLI | blocked: contract (Q-A) | | | 6 blocking gaps |
+| Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
+| Scan and manifest | in progress: tests + implementation | Claude subagent | 1 | Contract docs/contracts/scan.md; P-8..P-17 |
+| Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
+| PDF text converter | in progress: tests + implementation (provisional) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF pending but cheap |
+| Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
+| Image and scan converter | not started | | | D46, D67 benchmark |
+| Entity extraction | not started | | | |
+| Summarizer | not started | | | New module (D71) |
+| Writers | not started | | | D58 corrections, D60 collisions, D68 note.md.md |
+| Index | not started | | | D49 full txtai |
+| Search | not started | | | |
+| Answer | not started | | | |
+| Verify | not started | | | |
+| CLI | not started | | | |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
 
-## Research done (not decisions)
+Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
-- docs/research/spec-gaps.md: 106 blocking and 50 minor gaps, 18 SPEC contradictions, with a proposed default and a proposed Python interface per module. Gaps have IDs (SCAN-1, X-3, …).
-- docs/research/libraries.md: library candidates per module with licences and Python 3.14 status.
-- docs/research/models.md: GGUF/whisper candidates per task with sizes, VRAM estimates and licences, plus six candidate test books.
+## Environment
 
-## Dependencies awaiting owner confirmation
+- GPU: the owner's terminal shows the RTX 4070 Laptop (8188 MiB, driver 620.85.02). Inside the lead agent's sandbox `nvidia-smi` fails ("couldn't communicate with the NVIDIA driver") and `ls -l /dev/nvidia*` prints only `total 0` (no /dev/nvidia0 or /dev/nvidiactl device nodes visible). The sandbox hides the GPU devices; GPU work waits until the sandbox exposes /dev/nvidia*.
+- The home directory is read-only to agents: Cargo, uv and temp dirs are redirected into the repo (target/cargo-home, .uv-cache, target/tmp, .python).
 
-Approved: maturin, PyO3, pytest, Typer; pydantic v2 (D51); Rust walkdir, sha2, serde, serde_json (D52); platformdirs (D53); full txtai with torch/transformers (D49).
-Still open (details in docs/research/libraries.md):
-- PDF text: pypdf, pdfminer.six, pdfplumber or PyMuPDF (AGPL; 2.x pulls in onnxruntime).
-- Audio: pywhispercpp (CPU wheels only; CUDA needs a source build) plus ffmpeg or PyAV for decoding.
-- LLM/VLM/embeddings: llama-cpp-python (no CUDA wheel for 3.14; build from source) or the JamePeng fork (has CUDA 3.14 wheels and `rank()` for rerankers).
+## Provisional decisions (lead; owner reviews in batches)
 
-## Questions for the owner
+| P | Decision | Reason |
+| --- | --- | --- |
+| P-1 | Typed objects: pydantic `strict=True, frozen=True, extra="forbid"`; sequences are tuples (X-1) | D47: wrong or extra fields fail loudly |
+| P-2 | `archivist/errors.py`: ArchivistError, ManifestError, StateError, ConversionError (X-9) | One exception family to catch |
+| P-3 | Paths vault-relative, `/`, NFC, sorted, root = "" (X-7, SCAN-12) | Same results on every OS; testable |
+| P-4 | Hash written `sha256:<64 hex>` (SCAN-3) | Prefix allows a later algorithm change |
+| P-5 | Generated-file layout: YAML `archivist: <kind>`, `source`, `source_hash`, `model`, `generated`; D58 warning as an HTML comment on the first line after the frontmatter; `# <title>`; UTF-8, LF, one trailing newline (X-3, X-5, X-6) | Marker identifies app files; comment hidden in reading view |
+| P-6 | `generated` is UTC ISO 8601 with seconds and `Z` (X-4) | Unambiguous |
+| P-7 | One shared helper `archivist.generated` adds header, warning and title, writes atomically and records the manifest; converters return body + model only (X-11, X-10) | Manifest updated in one place |
+| P-8 | Source extensions: `.md .markdown .txt .pdf .png .jpg .jpeg .webp .tif .tiff .bmp .gif .mp3 .m4a .wav .ogg .oga .opus .flac .aac`, case-insensitive (SCAN-7) | Formats standard decoders handle |
+| P-9 | `.archivist/` is never scanned, even with include_hidden | App data isn't a note |
+| P-10 | Generated files are recognised by manifest entry or by the `archivist:` frontmatter key (SCAN-9) | Survives a lost manifest |
+| P-11 | Source-state record (size, mtime, hash per source) in app-data under `vaults/<sha256 of root path>/state.json`, written by `commit_state` after a successful sync (SCAN-2) | D15's manifest lists only generated files |
+| P-12 | Equal size and mtime ⇒ unchanged without hashing (D56) | Cheap rescans |
+| P-13 | Manifest entry checks, first match wins: orphaned (all sources gone) → missing → edited (SCAN-5) | Each file in one list |
+| P-14 | Unreadable files go to `errors`; scan continues (SCAN-15) | One bad file doesn't stop sync |
+| P-15 | `stale` also when `edited` is non-empty (SCAN-6) | D58: corrections must be recorded by a sync |
+| P-16 | Corrupt manifest → ManifestError; corrupt state → StateError; bad root → ArchivistError | Fail loudly |
+| P-17 | Manifest JSON `{"version":1,"files":{path:{kind,hash,sources}}}`; state JSON similar | Versioned, extensible for D58 corrections |
+| P-18 | PDF page marker heading `## Page N`, physical 1-based (PDF-2, PDF-6) | Linkable as [[doc.pdf.md#Page 3]]; also owner question Q-PDF-1 |
+| P-19 | PDF text clean-up: LF, strip trailing whitespace, collapse blank runs, NFC, no de-hyphenation (PDF-5) | Faithful text for quote verification |
+| P-20 | Pages with < 20 non-whitespace chars are listed for the scan converter; marker kept; one companion per PDF (PDF-3, PDF-7) | Also owner question Q-PDF-2 |
+| P-21 | PDF `model` field: `PyMuPDF <version>` (PDF-4) | A library upgrade can trigger reprocessing |
+| P-22 | Encrypted/corrupt/empty PDFs raise ConversionError; no companion (PDF-8) | X-9 error policy |
+| P-23 | Converters only read sources; they write no files | Writes go through P-7 |
+| P-24 | Python pin expressed as `>=3.12,<3.13`; `.python-version` = 3.12 | D64 |
+| P-25 | Renames reported as deleted + new (SCAN-13) | Simple; hash-based move detection can come later |
+| P-26 | No file watcher in v1; scan at launch (SCAN-14) | D12 user-initiated sync |
 
-- **Q-A (biggest unblocker):** owner will answer by ID. One-line defaults: docs/research/decision-sheet.md. Scan and manifest are first: SCAN-1 manifest location/format, SCAN-2 record of user-file state, SCAN-3 hash, SCAN-4 "changed", SCAN-5 "orphaned", SCAN-6 staleness, SCAN-7 extensions, SCAN-8 skipped paths, SCAN-9 how generated files are recognised, SCAN-10 edited generated files, SCAN-11 deleted generated files; cross-cutting X-1, X-3..X-9, X-11.
-- ~~Q-B~~ answered: full txtai (D49).
-- **Q-C (D35, D36):** this machine has an RTX 4070 Mobile (8 GB), not the RTX 3050 4 GB reference, and its NVIDIA driver isn't loaded (nvidia-smi fails). Where should fit and speed tests run? Fix the driver here and cap VRAM at 4 GB, or use a separate reference machine?
-- Q-D partly answered (D51–D53); PDF, audio and LLM runtime libraries still open.
-- ~~Q-E~~ answered: git initialised; Claude subagents used for all roles for now.
-- **Q-F (D5, models):** does the 2 GB per-model cap mean file size or VRAM, and does a VLM's image encoder (mmproj) count? May Qwen3.5-4B (the strongest answer model that fits 4 GB) also serve as the scan converter under the answer-model exception?
-- **Q-G (SPEC contradictions):** 18 are listed in spec-gaps.md §0. The most consequential: D8 vs D9 (where links for plain Markdown notes go; WRT-5), D24 vs D19/D20 (links to user notes), D41 vs the ask pipeline (embedding, reranker and answer models together; CAT-13), and the Writers contract needing an LLM for summaries and status lines (ENT-6, WRT-7).
+## Dependencies
+
+Approved: maturin, PyO3, pytest, Typer, pydantic v2 (D51), Rust walkdir/sha2/serde/serde_json (D52), platformdirs (D53), full txtai with torch (D49), PyMuPDF (D62), pywhispercpp and faster-whisper for the benchmark (D63), official llama-cpp-python CUDA wheels (D64).
+Awaiting confirmation: see Q-CAT-3 and Q-AUD-1.
+
+## Questions for the owner — batch for Model catalog/probe, PDF, Audio
+
+Each has a proposed default; work continues on the default where it's cheap to change.
+
+- **Q-CAT-1 (CAT-3):** Choose each task's model by benchmark on this machine (accuracy first, then speed, must fit the 4 GB budget) from the licence-checked candidates in docs/research/models.md? Default: yes.
+- **Q-CAT-2 (CAT-7):** In v1, support only NVIDIA (CUDA); AMD/Intel/Apple GPUs and no-GPU machines get a clear "not supported yet" message (consistent with D66)? Default: yes.
+- **Q-CAT-3 (CAT-8):** Approve nvidia-ml-py (BSD) for VRAM/driver detection and psutil (BSD) for RAM/CPU? Default: yes.
+- **Q-CAT-4 (CAT-9, D6):** Model files: on first run, after the user confirms, download them from Hugging Face into the app-data folder and verify their hash; `ARCHIVIST_MODELS_DIR` points to pre-downloaded files instead. Default: yes.
+- **Q-CAT-5 (D70):** While answering, must the embedding model, reranker and answer model all fit together in the 4 GB GPU budget, or may the embedding model and reranker run on CPU so that the answer model gets more VRAM? Default: all three on GPU when they fit; otherwise embedding and reranker on CPU, decided by benchmark.
+- **Q-CAT-6 (CAT-12, D17):** "Capable enough" for the model-based support check: enable it for an answer model only if it measurably improves sourcing accuracy on the evaluation set. Default: yes.
+- **Q-PDF-1 (PDF-2):** Page markers in PDF companions are visible headings `## Page 3` (linkable from citations). Default: yes; already being built.
+- **Q-PDF-2 (PDF-3):** Mixed PDFs: decide per page; pages without a text layer go to the scan converter; one companion per PDF. Default: yes; already being built.
+- **Q-AUD-1 (AUD-2):** Decode audio with PyAV (bundled FFmpeg libraries; faster-whisper already uses it), not a system ffmpeg the user must install. Default: PyAV.
+- **Q-AUD-2 (AUD-3):** Transcript format: one line per segment, `[HH:MM:SS] text`. Alternative: a `## HH:MM:SS` heading every ~30 s (directly linkable). Default: per-segment lines.
+- **Q-AUD-3 (AUD-4):** Transcribe in the spoken language (auto-detected), record `language:` in the header; no translation. Default: yes.
+- **Q-AUD-4 (AUD-5):** No absolute word-error-rate bar; the benchmark winner is chosen per D63 and later model changes must not regress. Default: yes.
+- **Q-AUD-5 (D39, D42):** The audio benchmark needs known-text audio now. Pick the test books now? Default: Alice's Adventures in Wonderland (famous) + The Gold of Fairnilee (obscure, shortest), using their LibriVox recordings (downloaded into a git-ignored fixtures folder).
+- **Q-ENV-1:** The GPU devices aren't visible inside the agent sandbox (see Environment). Can the sandbox be given access to /dev/nvidia*?
