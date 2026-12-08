@@ -1,0 +1,23 @@
+{
+  "models": [],
+  "profiles": [],
+  "benchmarks": [],
+  "policy": {
+    "solo_suite_ids": [],
+    "answer_suite_id": "unconfigured",
+    "solo_metrics": [],
+    "answer_metric": {
+      "metric_id": "unconfigured",
+      "direction": "higher",
+      "accepted_floor": null
+    },
+    "fit_harness_id": "unconfigured",
+    "reference_device_name": "NVIDIA GeForce RTX 4070 Laptop GPU",
+    "sourcing_metric": {
+      "metric_id": "unconfigured",
+      "direction": "higher",
+      "accepted_floor": null
+    },
+    "required_sourcing_gain": 0.0
+  }
+}

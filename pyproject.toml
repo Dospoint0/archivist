@@ -21,6 +21,8 @@ dependencies = [
     "pymupdf>=1.24,<2",
     "txtai>=9,<10",
     "llama-cpp-python==0.3.19",
+    "nvidia-cuda-runtime-cu12==12.4.*; sys_platform == 'linux'",
+    "nvidia-cublas-cu12==12.4.*; sys_platform == 'linux'",
     "faster-whisper>=1.1,<2",
     "av>=12",
     "nvidia-ml-py>=12",

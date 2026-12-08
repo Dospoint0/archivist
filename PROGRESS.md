@@ -6,20 +6,20 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | CAT-1/2 implemented; pure selection and black-box tests in progress | Codex | 1 | No measured production configurations yet |
+| Model catalog and probe | probe + pure selection done; hidden 111/113 (scope validation fix in progress) | Codex, Claude | 2 | No measured production models yet |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
-| Audio converter | 18/18 hidden tests passed; review fixes in progress; offline benchmark harness validated | Codex | 2 | D63 default pending CUDA and measured comparison |
+| Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |
 | Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
-| Entity extraction | injected implementation in progress | Codex | 1 | Source spans and D58 filters; model recall unmeasured |
-| Summarizer | injected implementation in progress | Codex | 1 | New module (D71) |
-| Writers | not started | | | D58 corrections, D60 collisions, D68 note.md.md |
-| Index | not started | | | D49 full txtai |
-| Search | not started | | | |
-| Answer | 47/47 hidden tests pass; review in progress | Codex | 1 | Injected model (no real-model acceptance yet) |
-| Verify | 241/241 hidden tests pass after review fixes | Claude, Codex | 2 | Summary and quote sourcing; follow-up review in progress |
-| CLI | not started | | | |
+| Entity extraction | hidden 32/32 (fake model); review pending | Codex | 1 | Real recall (D93) unmeasured |
+| Summarizer | hidden 32/32 (fake model); review pending | Codex | 1 | |
+| Writers | phase 1 (generation) implementation + hidden tests in progress | Claude | 1 | Phase 2 = D58 corrections |
+| Index | txtai implementation + hidden tests in progress | Claude | 1 | |
+| Search | contract written | | | |
+| Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
+| Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
+| CLI | contract written (engine-cli.md) | | | |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
 
@@ -129,6 +129,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-100–P-119 | Catalog role, proof of fit, and lifecycle/setup defaults listed in [catalog contract](docs/contracts/catalog.md#provisional-defaults-for-lead-integration) | Do not treat candidate estimates as benchmark results |
 | P-120 | Check distinct same-citation passages until one is supported; reject clearly multi-sentence claims | No arbitrary first-hit veto or multi-sentence summary |
 | P-121 | Draft attempt carries one exact evidence chunk per claim, extracted from the prompt input | Bind verification to the model's actual citation |
+| P-127 | Dev venv gets nvidia-cuda-runtime-cu12 and nvidia-cublas-cu12 (NVIDIA pip libs, as torch already uses) on the loader path so the official cu124 llama-cpp-python wheel runs; verified `gpu offload: True` | Unblocks GPU benchmarks without building llama.cpp |
 | P-122–P-124 | Allocate generated pages by stable logical identity before formatting links; use deterministic writer ordering and layouts | Keep links stable through collisions and entity moves |
 | P-125–P-126 | Persist source-scoped corrections against a trusted baseline; keep last good extraction on failure | Preserve user edits and avoid stale or missing provenance |
 
