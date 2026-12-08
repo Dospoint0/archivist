@@ -1,0 +1,74 @@
+# Copy to ~/.dsh/profiles/web/cordis.patch.yml (merge with anything already there).
+# One provider row + one tool row per worker. Each providerName and toolName must be unique.
+# Model names: Claude Code accepts the aliases haiku / sonnet / opus.
+# Codex model ids: check with `codex` -> /model and replace the two below if they differ.
+
+- insert:
+    # ---------- Claude Code workers ----------
+    - id: subagent-claude-haiku
+      name: '@deepseek-ai/dsh-subagent-claude-code'
+      config:
+        providerName: claude-haiku
+        model: haiku
+        permissionMode: plan            # read-only reviewer
+    - id: tool-subagent-haiku
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: claude-haiku
+        toolName: subagent_haiku
+        maxDepth: provider-managed
+
+    - id: subagent-claude-sonnet
+      name: '@deepseek-ai/dsh-subagent-claude-code'
+      config:
+        providerName: claude-sonnet
+        model: sonnet
+        permissionMode: auto            # can edit files and run tests
+    - id: tool-subagent-sonnet
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: claude-sonnet
+        toolName: subagent_sonnet
+        maxDepth: provider-managed
+
+    - id: subagent-claude-opus
+      name: '@deepseek-ai/dsh-subagent-claude-code'
+      config:
+        providerName: claude-opus
+        model: opus
+        permissionMode: auto
+    - id: tool-subagent-opus
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: claude-opus
+        toolName: subagent_opus
+        maxDepth: provider-managed
+
+    # ---------- Codex workers ----------
+    - id: subagent-codex-luna
+      name: '@deepseek-ai/dsh-subagent-codex'
+      config:
+        providerName: codex-luna
+        model: gpt-6-luna               # verify the exact id
+        permissionMode: approve-for-me  # workspace-write sandbox, auto-reviewed approvals
+    - id: tool-subagent-luna
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: codex-luna
+        toolName: subagent_luna
+        backgroundMode: one-shot
+        maxDepth: provider-managed
+
+    - id: subagent-codex-sol
+      name: '@deepseek-ai/dsh-subagent-codex'
+      config:
+        providerName: codex-sol
+        model: gpt-6.2-sol              # verify the exact id
+        permissionMode: approve-for-me
+    - id: tool-subagent-sol
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: codex-sol
+        toolName: subagent_sol
+        backgroundMode: one-shot
+        maxDepth: provider-managed

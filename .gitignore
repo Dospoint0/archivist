@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+*.so
+*.pyd
+dist/
+
+# Rust
+target/
+
+# Models and local data
+models/
+*.gguf
+*.bin
+
+# Test notes generated at runtime
+tests/tmp/

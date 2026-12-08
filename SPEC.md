@@ -1,0 +1,193 @@
+# RAG Notes Assistant — Design Spec
+
+Source of truth for every design decision. Owner decides; new decisions are added as the next D-number.
+
+## Purpose and goals
+
+A local assistant that answers questions about a folder of personal notes, built for high speed at low resource cost on mid-range machines. The user points it at a directory; it indexes everything in it and answers in plain language with references to the source notes.
+
+**Goals**
+
+- Answer factual questions from the notes, e.g. "What was the name of the NPC that gave the party the xyz quest?"
+- Handle mixed sources: typed notes, voice recordings, PDFs, handwritten notes.
+- Keep query-time cost low: heavy processing happens once, at setup and when files change.
+- Find connections between notes automatically, so an answer can be assembled from facts spread across files.
+
+**Non-goals** — none recorded yet.
+
+**Target hardware** — mid-range machines are the target; low-end support is secondary. The first run detects the machine and chooses models to fit (D5).
+
+## Decision log
+
+| # | Decision | Rationale |
+| --- | --- | --- |
+| D1 | Filesystem-based: the user points the app at a notes directory; no import step or proprietary store for the notes themselves. | Notes stay portable and editable in any tool; low overhead. |
+| D2 | Expensive conversion (speech-to-text, OCR, PDF extraction) runs once at setup and when files are added or changed, never at query time. Results are saved as text companion files. | Query latency and memory stay low; companions make every source indexable as plain text. |
+| D3 | Small, specialized models per job (speech-to-text, OCR, embeddings/search) instead of one large general model. | Speed and low resource use. |
+| D4 | A language model is used only for the final step: turning retrieved passages into a readable answer. | Keeps the one expensive model call per question, on a small input. |
+| D5 | First run probes the system and picks a model per task, from the minimum viable model (e.g. Whisper tiny) up to the best that fits; each model is capped at 2 GB, except the answer model, which may use 4–6 GB where that measurably improves answers. | No fixed minimum spec; one-time ingest jobs can afford the strongest model the machine allows. |
+| D6 | Everything runs locally, including the answer model. | Privacy; no account, key or connection needed. |
+| D7 | Every folder gets a companion summary file. | Gives folder-level context for retrieval and for the user. |
+| D8 | The app may create new files inside the notes folders but never edits existing user files. Companion files sit next to their originals. | The user's notes are never at risk; companions travel with the notes. |
+| D9 | Connections are wikilinks written into companion files, generated at first run and whenever a file is added. | Readable, works with Obsidian-style tools, avoids symlink problems on Windows and sync services. |
+| D10 | Supported inputs: Markdown and text, PDFs, images (typed and handwritten), audio. Scanned pages and handwriting go through a vision-language model, or a stronger model when the hardware allows. | Conversion is one-time, so quality is worth the cost. |
+| D11 | Companion files are named after their source (session3.m4a → session3.m4a.md) and carry YAML frontmatter: source hash, model used, date produced. All output is Obsidian-compatible. | The hash detects stale companions; the model field allows re-processing with better models; the folder opens cleanly as an Obsidian vault. |
+| D12 | Syncing is user-initiated. On launch the app scans for changes and tells the user when the index is out of date. | The user controls when heavy processing runs. |
+| D13 | The answer model extracts entities (NPCs, quests, places, etc.) at ingest. Each entity gets its own page, and companions link to it with wikilinks. | Context-aware extraction; runs only at ingest. One page per entity gathers every mention. |
+| D14 | Folder summaries are named foldername.md inside the folder (the folder-note convention); if that name is taken, _foldername.md. | Works with Obsidian folder-note plugins; the fallback never overwrites a user's note. |
+| D15 | A manifest records every file the app creates and the hash of what it last wrote. Generated files carry a do-not-edit warning. The app may update or delete its own files. | Stale and orphaned files get cleaned up; user files are never touched. |
+| D16 | Chunk size is set automatically to the largest the chosen embedding model handles safely, minus headroom for a contextual prefix. A model catalog (each model's task, size, input limit and requirements) drives both the hardware probe and the chunker. | One table of facts instead of model limits scattered through the code; chunks always fit the model. |
+| D17 | Search combines keyword and semantic retrieval. When the answer model is capable enough, it also checks that the retrieved passages support the answer. | Keywords catch invented names; embeddings catch paraphrase; verification catches unsupported answers. |
+| D18 | Existing open-source libraries and tools are used wherever one fits; custom code only fills gaps. Each implementation choice is confirmed with the owner. | Proven components cut build time and bugs. |
+| D19 | Entity pages hold a status/summary line and a chronological Mentions section: one dated, sourced line per mention in any note. Retrieval also follows links to pull the original passages (graph expansion). | Facts from other notes reach the entity (e.g. a death in session 8); time order lets small models give the latest state. |
+| D20 | Generated entity pages are named _Entity.md (e.g. _Grimble.md) by default, and link to the user's own note for that entity when one exists. | Never collides with a user-written note; one naming rule for every case. |
+| D21 | Entities support aliases through Obsidian's aliases frontmatter field. | Obsidian compatibility; one entity found under all its names. |
+| D22 | The index database lives in the OS app-data folder, not in the notes folder. | Keeps sync clean; companions hold the expensive work, so a rebuild on another machine only re-indexes text. |
+| D23 | Each directory has a separate aliases file listing the aliases of the entities in it. The app copies those aliases into the aliases field of its own entity pages. | One readable place to review merges; Obsidian alias resolution still works through the generated pages. |
+| D24 | Generated wikilinks only target files that carry the app's YAML header (its own generated pages), written as [[_Grimble\|Grimble]]. User notes are reached through a link on the generated page. | No ambiguity when a user note shares the entity's name; user notes are never required to change. |
+| D25 | The aliases file is the one generated file the user may edit. When its hash no longer matches the manifest, the app reads the user's version as authoritative and never overwrites it. | The user confirms or undoes alias merges in one place. |
+| D26 | A background engine exposes a local API; thin front-ends (Obsidian plugin and/or CLI) sit on top. | One engine, several interfaces; front-ends stay simple. |
+| D27 | Models run in-process through txtai's llama.cpp support; no Ollama. whisper.cpp handles speech. | Same GGUF models and speed as Ollama without an extra service or an HTTP call per request. |
+| D28 | Machine-learning code is written in Python; everything else in Rust. | Python has the ML ecosystem; Rust gives speed and a lean, reliable core. |
+| D29 | txtai is the framework and its index is the store (keyword, vectors, graph). Where txtai lacks something Reor provides, Reor is used as a source. | txtai covers hybrid search, graph and pipelines in one Apache 2.0 dependency (D18). |
+| D30 | The aliases file is named _aliases.md. | Matches the underscore convention for generated files. |
+| D31 | The project is open source under AGPL-3.0. | Keeps all derivatives open; allows reusing Reor's AGPL code directly. |
+| D32 | Rust is built as a Python extension (PyO3 with maturin): Python is the main program, Rust supplies fast modules (scanning, hashing, manifest, watching). | Simplest packaging; one process; the pattern used by Polars and pydantic-core. |
+| D33 | The CLI is the first front-end; the Obsidian plugin follows. | Cheapest to build and easiest to test against. |
+| D34 | As many models as possible run on the ggml/GGUF family: llama.cpp for the answer model, vision-language model, embeddings and reranker; whisper.cpp for speech. PyTorch is avoided where an equivalent exists. | Quantized, CPU-optimized, and a far smaller install than PyTorch; txtai supports llama.cpp for both its LLM pipeline and embeddings. |
+| D35 | Reference machine (lower end of the target range): laptop with an RTX 3050 laptop GPU, a decent CPU and 8 GB of system RAM. | Common mid-range hardware; all speed and fit tests run against it. |
+| D36 | Accuracy outranks speed. Among accurate options, choose the fastest configuration that keeps the active model fully in GPU memory. | Models split between GPU and system RAM run several times slower. |
+| D37 | Entity extraction at ingest uses a smaller model than the answer model only if it extracts as accurately. | Faster first ingest without losing link quality. |
+| D38 | Answers open with a one-sentence answer, then detail. Citations point to the exact heading, page or audio timestamp. When nothing is found, the app says so and offers the closest related note. Sourcing is strictly enforced: every claim needs a citation whose quote is verified against the source. | Fast to read; every fact checkable; unsupported claims never reach the user. |
+| D39 | The evaluation set is one or two public-domain books split into chapters as test notes. An agent generates the questions late in the project. | Free, shareable test data with real characters, places and events. |
+| D40 | When a claim fails source verification: retry once; then answer partially with only verified claims; if none survive, say not found and offer the closest related note. | Strict sourcing without discarding answers that are partly right. |
+| D41 | Models load one at a time, and the loaded model stays resident until a different one is needed. Ingest runs in batches by model (all audio, then all images, then extraction). | Largest models fit in 4 GB of VRAM; follow-up questions skip reloading. |
+| D42 | Test books: one famous, one obscure. Both are short public-domain books with short chapters and freely available audio versions. | Comparing the two exposes answers given from the model's memory; free audio gives transcription tests a known text. |
+| D43 | Each stage in the system overview is its own module with its own tests. | Matches the black-box, per-module testing workflow. |
+| D44 | Stages that produce files (converters, extraction, writers) use those files as their contract: given an input file, the expected output file. | Easy to test and inspect; the files already exist in the design. |
+| D45 | Anything Rust would speed up is written in Rust. | Speed is a priority; model inference already runs in C/C++. |
+| D46 | Scan and handwriting tests are skipped for now; a PDF without a text layer may be used where it helps. | Converter accuracy depends on the chosen model; the only remedy for failure is a better model. |
+| D47 | In-memory stages (search, answer, verify) pass typed objects with declared fields; a missing or wrong field is an error. | Mistakes fail loudly instead of becoming wrong answers; tests can build exact inputs. |
+| D48 | Passage fields: file; heading, page or timestamp; text; score. Answer fields: one-sentence summary; claims (text, quote, source); status (verified, partial, not found). | Enough to cite exactly and to verify every quote. |
+| D49 | The full txtai package is used, including its required PyTorch and transformers dependencies. | Owner decision resolving the D29/D34 tension: txtai's standard install requires torch. |
+| D50 | Minimum Python version is 3.11. | Required by current txtai (D29). |
+| D51 | Typed objects (D47) are pydantic v2 models. | Owner-approved library (D18). |
+| D52 | File hashing uses SHA-256 (Rust sha2 crate). The scan uses the Rust walkdir crate and serde + serde_json. | Owner-approved libraries (D18, D45). |
+| D53 | The OS app-data folder (D22) is located with Python platformdirs. | Owner-approved library; one side decides the path, so Rust and Python never disagree. |
+
+## System overview
+
+The app is a Python program built on txtai, with Rust extension modules for file-system work, driven first by a CLI and later by an Obsidian plugin (D26, D28, D29, D32, D33). It works in two phases: **sync**, which converts and indexes the notes, and **ask**, which answers questions.
+
+- **Rust core** — folder scan, hashing, manifest, and the launch-time staleness check (D12, D15).
+- **Model catalog and hardware probe** — one table of models and their limits; the first run picks a model per task that fits the GPU (D5, D16, D36).
+- **Sync pipeline** — converters (whisper.cpp for audio, a vision-language model via llama.cpp for scans and handwriting, direct text extraction for PDFs with a text layer), entity extraction, and writers for companions, entity pages, folder summaries and _aliases.md (D10–D15, D19–D25).
+- **Index** — txtai's keyword, vector and graph index, stored in the OS app-data folder (D17, D22).
+- **Ask pipeline** — hybrid search, graph expansion, reranking, the answer model, then source verification (D17, D19, D38, D40).
+
+All models run in-process on llama.cpp or whisper.cpp, one loaded at a time (D27, D34, D41).
+
+```
+SYNC:  Notes folder -> Scan & manifest (Rust) -> Convert (audio, scans, PDFs) -> Extract & write (entities, summaries) -> Index (txtai, app data)
+                ^                                                                        |
+                +-------------------- generated files written back next to sources -----+
+ASK:   Question (CLI) -> Search (hybrid + graph links) -> Rerank & answer (GPU) -> Verify quotes -> Answer with sources
+                                                              ^                       |
+                                                              +-- retry once, then partial or not found
+```
+
+## Ingestion (sync)
+
+Sync turns every source into Markdown the index can read, writes link files, and never modifies a user file (D2, D8).
+
+| Source | Conversion | Output |
+| --- | --- | --- |
+| Markdown, text | None | Indexed as-is; entities extracted |
+| PDF with a text layer | Direct text extraction (library to be chosen) | Companion with page markers |
+| Scanned PDF, image, handwriting | Vision-language model via llama.cpp | Companion |
+| Audio | whisper.cpp | Companion with timestamps |
+
+**Generated files** — every one carries a YAML header (source hash, model, date), a do-not-edit warning, and an entry in the manifest (D11, D15):
+
+- Companion: source name + .md, next to the source (session3.m4a.md).
+- Entity page: _Entity.md, with a status line and a chronological Mentions section; links to the user's own note for that entity if one exists (D19, D20).
+- Folder summary: foldername.md, or _foldername.md if taken (D7, D14).
+- _aliases.md per directory; the one generated file the user may edit (D23, D25, D30).
+
+**Sequence**
+
+1. On launch, the Rust core scans the folder and reports whether the index is stale (D12).
+2. The user runs sync.
+3. Conversion runs in batches by model: audio, then images and scans, then PDFs (D41).
+4. The extraction model reads each new or changed text and returns entities and aliases (D13, D37).
+5. Entity pages get new Mention lines appended; status lines are regenerated where facts changed (D19).
+6. Folder summaries are regenerated for changed folders and their parents (D7).
+7. Stale or orphaned generated files are updated or deleted via the manifest (D15).
+8. The index is updated (D29).
+
+## Indexing and retrieval
+
+Retrieval combines keyword search, semantic search and the link graph, so both invented names and paraphrased questions find their passages (D17, D19).
+
+**Chunking** — chunk size is the largest the selected embedding model handles safely, minus headroom for a contextual prefix (file name, folder, folder-summary line), read from the model catalog (D16).
+
+**Index** — txtai holds the keyword index, the vectors and the link graph in one store in the OS app-data folder; embeddings run on llama.cpp (D22, D29, D34).
+
+**Query steps**
+
+1. Hybrid search: keyword and semantic results, fused (D17).
+2. Graph expansion: add passages from notes linked to the entities found (D19).
+3. Rerank the candidates with a small reranker on llama.cpp (D34).
+4. Pass the top passages to the answer model (Answer generation).
+
+## Answer generation
+
+The answer model writes only from retrieved passages, and no claim reaches the user without a verified source (D4, D38).
+
+**Model** — the largest answer model that fits fully in GPU memory, up to 4–6 GB on larger GPUs; about 3–3.5 GB on the 4 GB reference GPU. It runs in-process on llama.cpp and stays loaded between questions (D5, D35, D36, D41).
+
+**Format** — a one-sentence answer, then detail. Each claim cites its source as a link to the exact heading, PDF page or audio timestamp, with a supporting quote (D38).
+
+**Verification**
+
+1. Each quote is string-matched against the cited passage.
+2. When the model is capable enough, it also checks that the passages support the answer (D17).
+3. On failure: retry once; then answer with only the verified claims, marked partial; if none survive, say not found and offer the closest related note (D40).
+
+## Modules and contracts
+
+Each stage in the overview is its own module with its own black-box tests (D43). File-producing modules are tested on files; in-memory modules on typed objects (D44, D47).
+
+| Module | Language | Input | Output (contract) |
+| --- | --- | --- | --- |
+| Scan and manifest | Rust | Notes folder, manifest | List of new, changed, deleted and orphaned files; staleness flag |
+| Model probe | Python + catalog | Hardware info, model catalog | Chosen model per task |
+| Audio converter | Python (whisper.cpp) | Audio file | Companion .md with timestamps and YAML header |
+| Image and scan converter | Python (llama.cpp VLM) | Image or scanned PDF | Companion .md with YAML header |
+| PDF text converter | Python or Rust | PDF with text layer | Companion .md with page markers |
+| Entity extraction | Python (llama.cpp) | Text of a note or companion | Entities, aliases and dated facts with sources |
+| Writers | Rust where it speeds things up | Extraction output, manifest | Entity pages, folder summaries, _aliases.md, wikilinks; manifest updated |
+| Index | Python (txtai) | Text files | Updated keyword, vector and graph index |
+| Search | Python (txtai) | Question | Typed list of Passages |
+| Answer | Python (llama.cpp) | Question, Passages | Typed draft Answer |
+| Verify | Rust or Python | Draft Answer, Passages | Typed final Answer: verified, partial or not found |
+
+Rust takes any part it would speed up (D45); model inference stays in llama.cpp and whisper.cpp.
+
+**Typed objects** — confirmed fields (D48):
+
+- Passage: file, heading or page or timestamp, text, score.
+- Answer: one-sentence summary, claims (each with text, quote, source), status.
+
+## Testing and acceptance
+
+Accuracy is the first acceptance criterion; speed is judged second, on the reference machine (D35, D36).
+
+- **Accuracy** — one or two public-domain books split into chapters serve as test notes; an agent generates questions with known answers and sources late in the project (D39). One book is famous and one obscure, to expose answers given from memory; both have free audio versions for transcription tests (D42). A model, prompt or setting change is accepted only if accuracy holds or improves.
+- **Sourcing** — every answer's citations must pass quote verification; failures must follow the retry, partial, not-found path (D38, D40).
+- **Fit and speed** — on the reference machine each active model must sit fully in GPU memory; among accurate configurations, the fastest wins. No fixed time targets are set (D36).
+- **Safety of user files** — after any sync, every user file is byte-identical to before; only manifest-listed files may change (D8, D15).
+
+## Open questions
+
+None. New questions that come up during the build are added here and decided by the owner.

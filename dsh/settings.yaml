@@ -1,0 +1,5 @@
+# Merge into ~/.dsh/settings.yaml
+# Makes DeepSeek V4 Flash the default (lead) model.
+agent-default-model:
+  provider: deepseek-official
+  model: deepseek-v4-flash
