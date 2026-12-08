@@ -5,10 +5,10 @@ Updated by the lead agent after each module passes.
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
-| Scan and manifest | hidden tests pass 253/253; reviewed; round 3 fixes (2 symlink safety holes, performance) in progress | Claude subagent | 1 | Contract docs/contracts/scan.md |
+| Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
 | Model catalog and probe | waiting for owner batch (Q-CAT) | | | GPU not visible inside agent sandbox (see Environment) |
 | PDF text converter | passed 78/78; reviewed; fixes applied (P-42..P-44) | Claude subagent | 1 | Contract docs/contracts/pdf.md; P-18..P-23; Q-PDF-1/2 pending but cheap |
-| Generated-file helper (shared, P-7) | hidden tests pass 220/220; round 2 in progress | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
+| Generated-file helper (shared, P-7) | hidden tests pass 408/408; review in progress | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | waiting for owner batch (Q-AUD); benchmark needs GPU | | | D63 benchmark pywhispercpp vs faster-whisper |
 | Image and scan converter | not started | | | D46, D67 benchmark |
 | Entity extraction | not started | | | |
@@ -88,6 +88,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-35r | YAML quoting covers every non-string YAML scalar form (dates, hex, y/n, …) | Header must parse back to strings |
 | P-36r | A generated file keeps its collision name once assigned | Stable links (D60) |
 | P-40r | Unchanged writes still update manifest sources | Manifest stays accurate |
+| P-53 | `Manifest.load` treats a symlinked `.archivist` or `manifest.json` as no manifest (generated files then recognised by marker only); unchanged unreadable files no longer appear in `errors` | Load never follows links; follows from P-46 |
 | P-49..P-52 | Time truncated to seconds; CRLF→LF; companion field rules; path validation in remove | Byte-exact, fail-loud helper |
 
 ## Dependencies

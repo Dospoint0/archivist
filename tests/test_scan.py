@@ -487,6 +487,9 @@ def test_unreadable_file_is_an_error(vault: Path, state: Path) -> None:
     write(vault, "ok.md")
     bad = write(vault, "bad.md")
     commit_state(vault, ["ok.md", "bad.md"], state_path=state)
+    write(vault, "bad.md", "edited, so its size differs and it must be opened")
+    write(vault, "locked/old.md")
+    commit_state(vault, ["locked/old.md"], state_path=state)
     write(vault, "new_bad.txt")
     (vault / "new_bad.txt").chmod(0)
     bad.chmod(0)
@@ -541,3 +544,194 @@ def test_typed_objects_are_strict(vault: Path, state: Path) -> None:
     assert isinstance(result, ScanResult)
     with pytest.raises(pydantic.ValidationError):
         result.stale = False
+
+
+# --- round 3: symlink safety, cheap rescans, stat cache, lock (P-45..P-48) ----
+
+posix_non_root = pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX non-root"
+)
+
+
+def test_save_refuses_symlinked_app_dir(vault: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write(outside, "manifest.json", '{"version": 1, "files": {"x.md": '
+          '{"kind": "entity", "hash": "sha256:0", "sources": []}}}')
+    before = snapshot(outside)
+    (vault / ".archivist").symlink_to(outside, target_is_directory=True)
+    m = Manifest.load(vault)
+    check(m.entries(), (), "entries read through a symlinked .archivist")
+    m.record(ManifestEntry(path="_E.md", kind="entity", hash=sha(b"e")))
+    with pytest.raises(ManifestError):
+        m.save()
+    check(snapshot(outside), before, "outside folder after refused save")
+    assert (vault / ".archivist").is_symlink()
+
+
+def test_save_refuses_app_dir_that_is_a_file(vault: Path) -> None:
+    write(vault, ".archivist", "not a folder")
+    m = Manifest(vault)
+    m.record(ManifestEntry(path="_E.md", kind="entity", hash=sha(b"e")))
+    with pytest.raises(ManifestError):
+        m.save()
+    check((vault / ".archivist").read_text(), "not a folder", ".archivist file content")
+
+
+def test_save_replaces_symlinked_manifest_file_not_its_target(vault: Path, tmp_path: Path) -> None:
+    target = write(tmp_path, "outside/target.json", "precious")
+    (vault / ".archivist").mkdir()
+    (vault / ".archivist" / "manifest.json").symlink_to(target)
+    check(Manifest.load(vault).entries(), (), "entries via symlinked manifest.json")
+    m = Manifest(vault)
+    m.record(ManifestEntry(path="_E.md", kind="entity", hash=sha(b"e")))
+    m.save()
+    check(target.read_text(), "precious", "symlink target after save")
+    assert not (vault / ".archivist" / "manifest.json").is_symlink()
+    check([e.path for e in Manifest.load(vault).entries()], ["_E.md"], "entries")
+
+
+@posix_non_root
+def test_manifest_checks_never_follow_symlinks(vault: Path, tmp_path: Path, state: Path) -> None:
+    outside = tmp_path / "outside"
+    secret = write(outside, "x.md.md", MARKER)
+    write(outside, "src.pdf", b"%PDF")
+    (vault / "linked").symlink_to(outside, target_is_directory=True)
+    (vault / "direct.md").symlink_to(secret)
+    write(vault, "gen.md", MARKER)
+    h = sha(MARKER.encode())
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="linked/x.md.md", kind="companion", hash=h))
+    m.record(ManifestEntry(path="direct.md", kind="entity", hash=h))
+    m.record(ManifestEntry(path="gen.md", kind="companion", hash=h, sources=("linked/src.pdf",)))
+    m.save()
+    manifest_json = json.loads((vault / ".archivist" / "manifest.json").read_text())
+    for rel in ("linked/x.md.md", "direct.md"):
+        assert "size" not in manifest_json["files"][rel], (rel, manifest_json["files"][rel])
+    secret.chmod(0)  # reading it would show up as an error
+    try:
+        result = scan(vault, state_path=state)
+    finally:
+        secret.chmod(0o644)
+    check(result.missing, ("direct.md", "linked/x.md.md"), "missing")
+    check(result.orphaned, ("gen.md",), "orphaned")
+    check(result.edited, (), "edited")
+    check(result.errors, (), "errors")
+
+
+@posix_non_root
+def test_unchanged_sources_are_not_opened(vault: Path, state: Path) -> None:
+    count = 5000
+    paths = []
+    for i in range(count):
+        rel = f"d{i % 50}/n{i}.md" if i % 2 else f"d{i % 50}/n{i}.txt"
+        write(vault, rel, f"---\ntitle: {i}\n---\nnote {i}\n")
+        paths.append(rel)
+    commit_state(vault, paths, state_path=state)
+    edited = vault / "d1/n1.md"
+    edited.write_text("edited content, different size\n")
+    for rel in paths:
+        (vault / rel).chmod(0)  # chmod changes neither size nor mtime
+    try:
+        result = scan(vault, state_path=state)
+    finally:
+        for rel in paths:
+            (vault / rel).chmod(0o644)
+    # only the edited file (size differs) had to be opened
+    check([e.path for e in result.errors], ["d1/n1.md"], "error paths")
+    check(result.changed, (), "changed")
+    check(result.new, (), "new")
+    check(result.deleted, (), "deleted")
+
+
+def test_marker_check_reads_at_most_64k(vault: Path, state: Path) -> None:
+    filler = "x: y\n" * 14000  # ~70 KiB
+    write(vault, "late_close.md", "---\narchivist: companion\n" + filler + "---\n")
+    write(vault, "early_close.md", "---\narchivist: companion\n---\n" + filler)
+    check(scan(vault, state_path=state).new, ("late_close.md",), "new")
+
+
+def test_manifest_stat_cache(vault: Path, state: Path) -> None:
+    gen = write(vault, "a.pdf.md", MARKER)
+    h = sha(MARKER.encode())
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="a.pdf.md", kind="companion", hash=h))
+    m.record(ManifestEntry(path="_wrong.md", kind="entity", hash=sha(b"other")))
+    write(vault, "_wrong.md", MARKER)
+    m.record(ManifestEntry(path="_wrong.md", kind="entity", hash=sha(b"other")))
+    m.record(ManifestEntry(path="_later.md", kind="entity", hash=h))  # not on disk yet
+    m.save()
+    files = json.loads((vault / ".archivist" / "manifest.json").read_text())["files"]
+    st = gen.stat()
+    check(
+        (files["a.pdf.md"].get("size"), files["a.pdf.md"].get("mtime_ns")),
+        (st.st_size, st.st_mtime_ns),
+        "stat cache of a.pdf.md",
+    )
+    for rel in ("_wrong.md", "_later.md"):
+        assert "size" not in files[rel] and "mtime_ns" not in files[rel], (rel, files[rel])
+    # the cache survives load/save without record()
+    Manifest.load(vault).save()
+    files2 = json.loads((vault / ".archivist" / "manifest.json").read_text())["files"]
+    check(files2, files, "manifest after load/save round trip")
+    result = scan(vault, state_path=state)
+    check(result.edited, ("_wrong.md",), "edited")
+    check(result.missing, ("_later.md",), "missing")
+    # same size, new mtime: cache miss -> hashed -> edited
+    gen.write_text(MARKER.replace("body", "BODY"))
+    os.utime(gen, ns=(st.st_atime_ns, st.st_mtime_ns + 7_000_000_000))
+    check(scan(vault, state_path=state).edited, ("_wrong.md", "a.pdf.md"), "edited after change")
+
+
+@posix_non_root
+def test_manifest_stat_cache_skips_hashing(vault: Path, state: Path) -> None:
+    gen = write(vault, "a.pdf.md", MARKER)
+    m = Manifest.load(vault)
+    m.record(ManifestEntry(path="a.pdf.md", kind="companion", hash=sha(MARKER.encode())))
+    m.save()
+    gen.chmod(0)  # hashing it would fail and show up as an error
+    try:
+        result = scan(vault, state_path=state)
+    finally:
+        gen.chmod(0o644)
+    check(result.errors, (), "errors")
+    check(result.edited, (), "edited")
+
+
+def test_manifest_without_stat_cache_is_valid(vault: Path, state: Path) -> None:
+    write(vault, "a.pdf.md", MARKER + "user fix\n")
+    write(vault, ".archivist/manifest.json", json.dumps({
+        "version": 1,
+        "files": {"a.pdf.md": {"kind": "companion", "hash": sha(MARKER.encode()), "sources": []}},
+    }))
+    check([e.path for e in Manifest.load(vault).entries()], ["a.pdf.md"], "entries")
+    check(scan(vault, state_path=state).edited, ("a.pdf.md",), "edited")
+
+
+def test_concurrent_writes_are_serialised(vault: Path, state: Path) -> None:
+    import threading
+
+    for i in range(20):
+        write(vault, f"n{i}.md", f"note {i}")
+    errors: list[BaseException] = []
+
+    def commit(i: int) -> None:
+        try:
+            commit_state(vault, [f"n{i}.md"], state_path=state)
+            m = Manifest.load(vault)
+            m.record(ManifestEntry(path=f"_E{i}.md", kind="entity", hash=sha(b"x")))
+            m.save()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=commit, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check(errors, [], "errors in threads")
+    files = json.loads(state.read_text())["files"]
+    check(sorted(files), sorted(f"n{i}.md" for i in range(20)), "state files")
+    leftovers = [p.name for p in state.parent.iterdir() if p.name != "state.json"]
+    leftovers += [p.name for p in (vault / ".archivist").iterdir() if p.name != "manifest.json"]
+    check(leftovers, [], "temp files left")

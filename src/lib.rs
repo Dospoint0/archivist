@@ -42,8 +42,16 @@ impl From<CoreError> for PyErr {
     }
 }
 
-/// (path, kind, hash, sources) as exchanged with Python.
-type ManifestRow = (String, String, String, Vec<String>);
+/// (path, kind, hash, sources, size, mtime_ns) as exchanged with Python;
+/// size and mtime_ns are the optional stat cache (P-47).
+type ManifestRow = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    Option<u64>,
+    Option<i64>,
+);
 
 /// `sha256:<hex>` of a file's bytes. Reads only.
 #[pyfunction]
@@ -57,8 +65,28 @@ fn load_manifest(py: Python<'_>, root: PathBuf) -> PyResult<Vec<ManifestRow>> {
     let manifest = py.detach(|| vault::load_manifest(&root))?;
     Ok(manifest
         .into_iter()
-        .map(|(path, rec)| (path, rec.kind, rec.hash, rec.sources))
+        .map(|(path, rec)| {
+            (
+                path,
+                rec.kind,
+                rec.hash,
+                rec.sources,
+                rec.size,
+                rec.mtime_ns,
+            )
+        })
         .collect())
+}
+
+/// (size, mtime_ns) of a generated file whose hash equals `hash`, else None.
+#[pyfunction]
+fn generated_stat(
+    py: Python<'_>,
+    root: PathBuf,
+    path: String,
+    hash: String,
+) -> PyResult<Option<(u64, i64)>> {
+    Ok(py.detach(|| vault::generated_stat(&root, &path, &hash, &py_nfc))?)
 }
 
 /// Atomically write the manifest from rows.
@@ -66,13 +94,20 @@ fn load_manifest(py: Python<'_>, root: PathBuf) -> PyResult<Vec<ManifestRow>> {
 fn save_manifest(py: Python<'_>, root: PathBuf, rows: Vec<ManifestRow>) -> PyResult<()> {
     let files: vault::Manifest = rows
         .into_iter()
-        .map(|(path, kind, hash, sources)| {
+        .map(|(path, kind, hash, sources, size, mtime_ns)| {
+            // The stat cache is only meaningful as a pair.
+            let (size, mtime_ns) = match (size, mtime_ns) {
+                (Some(s), Some(m)) => (Some(s), Some(m)),
+                _ => (None, None),
+            };
             (
                 path,
                 vault::ManifestRecord {
                     kind,
                     hash,
                     sources,
+                    size,
+                    mtime_ns,
                 },
             )
         })
@@ -81,19 +116,27 @@ fn save_manifest(py: Python<'_>, root: PathBuf, rows: Vec<ManifestRow>) -> PyRes
     Ok(())
 }
 
-/// NFC normalisation through Python's `unicodedata` (no approved Rust crate).
-/// Safe to call while detached: it reattaches only for non-ASCII text.
-fn py_nfc(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_owned();
+/// Batch NFC normalisation through Python's `unicodedata` (no approved Rust
+/// crate). Safe to call while detached: it reattaches once per batch, and
+/// not at all when every string is ASCII.
+fn py_nfc(texts: Vec<String>) -> Vec<String> {
+    if texts.iter().all(|t| t.is_ascii()) {
+        return texts;
     }
-    Python::attach(|py| -> PyResult<String> {
-        py.import("unicodedata")?
-            .getattr("normalize")?
-            .call1(("NFC", text))?
-            .extract()
+    Python::attach(|py| -> PyResult<Vec<String>> {
+        let normalize = py.import("unicodedata")?.getattr("normalize")?;
+        texts
+            .iter()
+            .map(|text| {
+                if text.is_ascii() {
+                    Ok(text.clone())
+                } else {
+                    normalize.call1(("NFC", text.as_str()))?.extract()
+                }
+            })
+            .collect()
     })
-    .unwrap_or_else(|_| text.to_owned())
+    .unwrap_or(texts)
 }
 
 /// Record the state of `entries` = [(NFC path, expected hash or None)].
@@ -152,6 +195,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hash_file, m)?)?;
     m.add_function(wrap_pyfunction!(load_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(save_manifest, m)?)?;
+    m.add_function(wrap_pyfunction!(generated_stat, m)?)?;
     m.add_function(wrap_pyfunction!(commit_state, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     Ok(())

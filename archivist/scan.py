@@ -216,13 +216,19 @@ def commit_state(
 
 
 class Manifest:
-    """The app's record of every file it generated (D15, D55)."""
+    """The app's record of every file it generated (D15, D55).
+
+    Alongside each entry it keeps an internal stat cache (size, mtime_ns) of
+    the generated file, valid when its content hash equals the entry hash, so
+    `scan` can skip re-hashing unchanged generated files (P-47).
+    """
 
     def __init__(
         self, root: str | os.PathLike, entries: Iterable[ManifestEntry] = ()
     ) -> None:
         self._root = _root(root)
         self._entries: dict[str, ManifestEntry] = {}
+        self._stats: dict[str, tuple[int, int]] = {}
         for entry in entries:
             self.record(entry)
 
@@ -241,38 +247,60 @@ class Manifest:
         root_path = _root(root)
         with _core_errors():
             rows = _core.load_manifest(str(root_path))
-        entries = []
-        for path, kind, hash_, sources in rows:
+        manifest = cls(root_path)
+        for path, kind, hash_, sources, size, mtime_ns in rows:
             try:
-                entries.append(
-                    ManifestEntry(path=path, kind=kind, hash=hash_, sources=tuple(sources))
+                entry = ManifestEntry(
+                    path=path, kind=kind, hash=hash_, sources=tuple(sources)
                 )
             except ValidationError as exc:
                 raise ManifestError(
                     f"invalid manifest entry {path!r} in {root_path}: {exc}"
                 ) from None
-        return cls(root_path, entries)
+            manifest._entries[entry.path] = entry
+            if size is not None and mtime_ns is not None:
+                manifest._stats[entry.path] = (size, mtime_ns)
+        return manifest
 
     def get(self, path: str) -> ManifestEntry | None:
         return self._entries.get(unicodedata.normalize("NFC", path))
 
     def record(self, entry: ManifestEntry) -> None:
-        """Insert or replace the entry with the same path."""
+        """Insert or replace the entry with the same path.
+
+        If the file exists and its hash equals `entry.hash`, its current size
+        and mtime are cached for the next scan (P-47).
+        """
         if not isinstance(entry, ManifestEntry):
             raise TypeError(f"expected ManifestEntry, got {type(entry).__name__}")
+        with _core_errors():
+            stat = _core.generated_stat(str(self._root), entry.path, entry.hash)
         self._entries[entry.path] = entry
+        if stat is None:
+            self._stats.pop(entry.path, None)
+        else:
+            self._stats[entry.path] = stat
 
     def remove(self, path: str) -> None:
         """Remove the entry for `path`; no error if absent."""
-        self._entries.pop(unicodedata.normalize("NFC", path), None)
+        path = unicodedata.normalize("NFC", path)
+        self._entries.pop(path, None)
+        self._stats.pop(path, None)
 
     def entries(self) -> tuple[ManifestEntry, ...]:
         """All entries, sorted by path."""
         return tuple(self._entries[p] for p in sorted(self._entries))
 
     def save(self) -> None:
-        """Atomically write the manifest; creates `<root>/.archivist/` if needed."""
-        rows = [(e.path, e.kind, e.hash, list(e.sources)) for e in self.entries()]
+        """Atomically write the manifest; creates `<root>/.archivist/` if needed.
+
+        Raises ManifestError, writing nothing, if `.archivist` exists but is
+        not a real folder (e.g. a symlink, P-45).
+        """
+        rows = []
+        for e in self.entries():
+            size, mtime_ns = self._stats.get(e.path, (None, None))
+            rows.append((e.path, e.kind, e.hash, list(e.sources), size, mtime_ns))
         with _core_errors():
             _core.save_manifest(str(_root(self._root)), rows)
 
