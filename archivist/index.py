@@ -20,6 +20,9 @@ txtai adapter (the smallest that fits, P-94):
 * txtai writes ``.npy`` spool files with ``tempfile`` and SQLite may spill
   private temporary databases; both are pointed at ``<data_dir>/tmp`` while a
   txtai call runs, so nothing is written outside ``data_dir``.
+* ``onnxruntime`` (pulled in by txtai's ONNX model support) is hidden while
+  txtai imports: its import writes telemetry files under the user cache and a
+  ``.ses`` file in the temp dir, and the index never runs an ONNX model.
 * ``import txtai`` imports ``llama_cpp`` unconditionally. The CUDA 12 runtime
   it needs is preloaded from pip wheels (`archivist._cuda`, P-127). If the
   native library still cannot load, llama-cpp-python raises ``RuntimeError``,
@@ -412,25 +415,41 @@ def _sql_quote(value: str) -> str:
 
 
 def _txtai() -> Any:
-    """Import txtai, masking an installed-but-unloadable llama_cpp (see module docstring)."""
+    """Import txtai with unneeded optional native packages masked (see module docstring).
+
+    * ``onnxruntime``: txtai's ONNX model support imports it at package import.
+      Importing onnxruntime writes a telemetry device ID and SQLite database
+      under ``$XDG_CACHE_HOME/Microsoft/DeveloperTools`` and a ``.ses`` file in
+      the temp dir, i.e. outside ``data_dir``. The index never runs an ONNX
+      model, so it is hidden while txtai imports (txtai treats it as absent).
+    * ``llama_cpp``: masked only if it is installed but its native library
+      cannot load (txtai only tolerates ``ImportError``).
+
+    Masks are removed afterwards, so other modules still import these normally.
+    """
     global _TXTAI
     if _TXTAI is None:
-        masked = False
+        masked: list[str] = []
         if "txtai" not in sys.modules:
-            try:
-                import llama_cpp  # noqa: F401  (txtai imports it unconditionally)
-            except ImportError:
-                pass
-            except Exception:  # native library missing: txtai only catches ImportError
-                masked = sys.modules.get("llama_cpp") is None
-                if masked:
-                    sys.modules["llama_cpp"] = None  # type: ignore[assignment]
+            if "onnxruntime" not in sys.modules:
+                masked.append("onnxruntime")
+            if "llama_cpp" not in sys.modules:
+                try:
+                    import llama_cpp  # noqa: F401  (txtai imports it unconditionally)
+                except ImportError:
+                    pass
+                except Exception:  # native library missing
+                    if sys.modules.get("llama_cpp") is None:
+                        masked.append("llama_cpp")
+            for name in masked:
+                sys.modules[name] = None  # type: ignore[assignment]
         try:
             import txtai.embeddings
             import txtai.graph
         finally:
-            if masked and sys.modules.get("llama_cpp", 0) is None:
-                del sys.modules["llama_cpp"]
+            for name in masked:
+                if name in sys.modules and sys.modules[name] is None:
+                    del sys.modules[name]
         _TXTAI = txtai
     return _TXTAI
 

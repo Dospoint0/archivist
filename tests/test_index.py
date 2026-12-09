@@ -600,3 +600,72 @@ def test_fixture_companions_chunk_by_page_and_time():
         (Location(timestamp="00:01:05"), "Grimble the innkeeper is missing."),
     ]
     assert all(isinstance(c, IndexedChunk) for c in pdf + audio)
+
+
+_REDIRECTED_RUN = r"""
+import hashlib, re, sys
+from pathlib import Path
+from archivist.index import IndexDocument, open_index
+
+class Profile:
+    profile_id, input_limit, prefix_headroom = "fake-redirect", 48, 16
+    def count_tokens(self, prepared):
+        return len(re.findall(r"\w+|[^\w\s]", prepared))
+    def embed(self, text):
+        out = []
+        for item in text:
+            v = [0.05] + [0.0] * 31
+            for w in re.findall(r"\w+", item.lower()):
+                v[1 + hashlib.sha256(w.encode()).digest()[0] % 31] += 1.0
+            out.append(v)
+        return out
+
+with open_index(Path(sys.argv[1]), Profile()) as index:
+    index.update([IndexDocument(file="a.md", kind="note", text="# A\nGrimble the innkeeper.",
+                                targets=("b.md",)),
+                  IndexDocument(file="b.md", kind="note", text="Zorblax quest.")], [])
+    assert index.hybrid("Grimble", limit=2)
+    index.update([], ["b.md"])
+with open_index(Path(sys.argv[1]), Profile()) as index:
+    assert index.hybrid("innkeeper", limit=2)
+print("ok")
+"""
+
+
+def test_import_update_hybrid_write_nothing_outside_data_dir(tmp_path):
+    """Fresh process with HOME/XDG/TMPDIR redirected: only data_dir gains files.
+
+    Regression: onnxruntime (imported via txtai) wrote telemetry under
+    XDG_CACHE_HOME and a `.ses` file into TMPDIR.
+    """
+    import subprocess
+
+    redirected = {
+        "HOME": tmp_path / "home",
+        "XDG_CACHE_HOME": tmp_path / "xdg_cache",
+        "XDG_CONFIG_HOME": tmp_path / "xdg_config",
+        "XDG_DATA_HOME": tmp_path / "xdg_data",
+        "TMPDIR": tmp_path / "tmp",
+    }
+    for folder in redirected.values():
+        folder.mkdir()
+    data_dir = tmp_path / "app-data"
+    env = {**os.environ, **{k: str(v) for k, v in redirected.items()}, "HF_HUB_OFFLINE": "1"}
+    repo = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        [sys.executable, "-c", _REDIRECTED_RUN, str(data_dir)],
+        cwd=tmp_path, env={**env, "PYTHONPATH": str(repo)},
+        capture_output=True, text=True, timeout=300,
+    )
+    assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-3000:]
+    leaked = sorted(
+        str(p.relative_to(tmp_path))
+        for folder in redirected.values()
+        for p in folder.rglob("*")
+    )
+    assert leaked == [], f"written outside data_dir: {leaked}"
+    outside = sorted(
+        p.name for p in tmp_path.iterdir() if p.name not in {*(v.name for v in redirected.values()), "app-data"}
+    )
+    assert outside == [], f"unexpected files next to data_dir: {outside}"
+    assert (data_dir / "index.json").is_file()
