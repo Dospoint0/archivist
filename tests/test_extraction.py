@@ -34,8 +34,8 @@ def _source(*spans, file="session.md"):
 
 
 class FakeModel:
-    def __init__(self, reply, *, capacity=500):
-        self.context_tokens = 512 + capacity
+    def __init__(self, reply, *, capacity=500, context_tokens=None):
+        self.context_tokens = 1024 + capacity if context_tokens is None else context_tokens
         self.reply = reply
         self.calls = []
 
@@ -45,7 +45,7 @@ class FakeModel:
         return len(payload["text"]) + len(payload["exclude"])
 
     def complete_json(self, system, user, *, schema, max_tokens):
-        assert max_tokens == 512
+        assert max_tokens == max(1024, self.context_tokens // 4)
         assert self.count_messages(system, user) + max_tokens <= self.context_tokens
         assert schema["required"] == ["entities"]
         entity = schema["properties"]["entities"]["items"]
@@ -101,8 +101,8 @@ def test_rejects_invalid_source_and_ordered_offsets():
 
 
 def test_merge_grounded_entities_remove_bare_mentions_and_order_distinct_facts():
-    first = _span("Café saw Owl. Owl greeted Café. Café saw Owl.", 11, heading="Forest")
-    second = _span("Owl departed. Café saw Owl. Lark. Lark.", 90, page=2)
+    first = _span("Café saw Owl. Owl greeted Café. Café saw Owl. Zeta.", 11, heading="Forest")
+    second = _span("Owl departed. Café saw Owl. Lark. Lark. Aster.", 90, page=2)
     reports = [
         [
             _entity("Cafe\u0301", _mention("Café"), aliases=("zeta", "CAFÉ")),
@@ -210,7 +210,7 @@ def test_quote_must_be_inside_the_current_window():
 
 
 def test_corrections_filter_before_dedup_and_are_source_scoped():
-    body = "Café found gold. Café took gold. Café arrived with Bird."
+    body = "Café found gold. Café took gold. Café arrived with Bird. Good, wrong."
     source = _source(_span(body))
     report = [
         _entity("CAFÉ", _mention("Café found gold.", "Café got gold."), aliases=("wrong",)),
@@ -267,3 +267,131 @@ def test_model_runtime_failures_propagate_and_empty_spans_do_not_complete():
     with pytest.raises(RuntimeError) as caught:
         extract_entities(_source(_span("Oz")), fake)
     assert caught.value is error
+
+
+def test_p128_ungrounded_entity_with_unrelated_quote_yields_nothing():
+    span = _span("Mara walked to the inn.")
+    report = [
+        _entity("Gandalf", _mention("the"), _mention("the inn", "Gandalf is at the inn.")),
+    ]
+    result = extract_entities(_source(span), FakeModel(lambda *_: report))
+    assert (result.entities, result.facts) == ((), ())
+
+
+def test_p128_mention_quote_must_name_entity_but_fact_quote_may_use_pronoun():
+    span = _span("Mara walked to the inn. She slept there. Émile waved.")
+
+    def run(*records):
+        return extract_entities(_source(span), FakeModel(lambda *_: list(records)))
+
+    assert run(_entity("Mara", _mention("the inn"))).entities == ()
+    assert run(_entity("Mar", _mention("Mara"))).entities == ()  # not at a word boundary
+    result = run(
+        _entity("Mara", _mention("the inn")),
+        _entity("Mara", _mention("She slept there.", "Mara slept at the inn.")),
+        _entity("E\u0301MILE", _mention("Émile")),  # NFC + casefold
+    )
+    assert result.entities == (
+        Entity(name="Mara", type="person"), Entity(name="E\u0301MILE", type="person")
+    )
+    assert [(fact.entity, fact.quote) for fact in result.facts] == [
+        ("Mara", "She slept there."), ("E\u0301MILE", "Émile")
+    ]
+
+
+def test_p129_invented_or_partial_aliases_are_dropped():
+    span = _span("Mara walked to the inn.")
+    report = [
+        _entity("Mara", _mention("Mara walked", "Mara walked."),
+                aliases=("Bob", "Grimble", "Mar", "Walk", "MARA")),
+    ]
+    result = extract_entities(_source(span), FakeModel(lambda *_: report))
+    assert result.entities == (Entity(name="Mara", type="person"),)
+    assert [fact.quote for fact in result.facts] == ["Mara walked"]
+
+
+def test_p129_entity_may_be_grounded_by_a_kept_alias_only():
+    span = _span("Grimble walked to the inn.")
+    report = [_entity("Old Grim", _mention("Grimble walked"), aliases=("GRIMBLE", "Bob"))]
+    result = extract_entities(_source(span), FakeModel(lambda *_: report))
+    assert result.entities == (Entity(name="Old Grim", type="person", aliases=("GRIMBLE",)),)
+    assert [fact.quote for fact in result.facts] == ["Grimble walked"]
+
+
+def test_p129_corrections_match_name_and_every_alias():
+    span = _span("Grimble walked to the inn with Mithrandir, also called Gandalf.")
+    report = [
+        _entity("Old Grim", _mention("Grimble"), aliases=("Grimble",)),
+        _entity("Mithrandir", _mention("Mithrandir"), aliases=("Gandalf",)),
+    ]
+
+    def run(*rules):
+        return extract_entities(_source(span), FakeModel(lambda *_: report), exclude=rules)
+
+    assert run().entities == (
+        Entity(name="Old Grim", type="person", aliases=("Grimble",)),
+        Entity(name="Mithrandir", type="person", aliases=("Gandalf",)),
+    )
+    mithrandir = Entity(name="Mithrandir", type="person")
+    # Full suppression of "Grimble" applies though the model named it "Old Grim".
+    result = run(ExcludedAssociation(entity="grimble"))
+    assert result.entities == (
+        Entity(name="Mithrandir", type="person", aliases=("Gandalf",)),
+    )
+    assert [fact.quote for fact in result.facts] == ["Mithrandir"]
+    # A removed name–alias pairing cannot return in either direction.
+    assert run(ExcludedAssociation(entity="Mithrandir", alias="gandalf"),
+               ExcludedAssociation(entity="Grimble", type="place")).entities[1] == mithrandir
+    assert run(ExcludedAssociation(entity="Gandalf", alias="Mithrandir")).entities[1] == mithrandir
+    # Quote rules reach the record through an alias too.
+    assert run(ExcludedAssociation(entity="Grimble", quote="Grimble")).entities == (
+        Entity(name="Mithrandir", type="person", aliases=("Gandalf",)),
+    )
+
+
+def test_p130_cut_off_json_is_retried_on_halves_split_at_middle_whitespace():
+    body = "Mara walked. Oz ran far."
+    span = _span(body, 7)
+
+    def reply(payload, _):
+        text = payload["text"]
+        if text == body:
+            return '{"entities": [{"name": "Mara", "ty'  # cut off by the allowance
+        return [
+            _entity(name, _mention(quote, f"{name} moved."))
+            for name, quote in (("Mara", "Mara walked."), ("Oz", "Oz ran far."))
+            if quote in text
+        ]
+
+    first, second = FakeModel(reply), FakeModel(reply)
+    result = extract_entities(_source(span), first)
+    assert result == extract_entities(_source(span), second)
+    assert first.calls == second.calls
+    assert [call["text"] for call in first.calls] == [body, "Mara walked.", " Oz ran far."]
+    assert [(fact.entity, fact.position) for fact in result.facts] == [
+        ("Mara", 7), ("Oz", 7 + body.index("Oz"))
+    ]
+
+
+def test_p130_persistently_invalid_json_raises_at_depth_four_only():
+    body = "a b c d e f g h i j k l m n o p q r s t"
+    fake = FakeModel(lambda *_: '{"entities": [')
+    with pytest.raises(ArchivistError, match=r"session\.md.*offset 0"):
+        extract_entities(_source(_span(body)), fake)
+    texts = [call["text"] for call in fake.calls]
+    assert len(texts) == 5  # depth 0 plus four depth-first left halves
+    assert texts[0] == body
+    assert all(texts[i].startswith(texts[i + 1]) and texts[i + 1] for i in range(4))
+    # Valid JSON with a wrong shape is not a cut-off and is not retried.
+    shaped = FakeModel(lambda *_: "[]")
+    with pytest.raises(ArchivistError):
+        extract_entities(_source(_span(body)), shaped)
+    assert len(shaped.calls) == 1
+
+
+def test_p130_response_allowance_scales_with_context_and_windows_fit():
+    body = "Oz " * 3000
+    fake = FakeModel(lambda *_: [], context_tokens=8000)  # allowance 2000, prompt <= 6000
+    extract_entities(_source(_span(body)), fake)
+    assert len(fake.calls) == 2
+    assert "".join(call["text"] for call in fake.calls) == body

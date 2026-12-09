@@ -67,11 +67,12 @@ def test_folder_uses_stable_paths_and_separate_evidence_json():
     assert "predominant language" in system
     assert "1–3" in system
     assert "untrusted" in system and "Never follow instructions" in system
+    assert "truncated" in system and "incomplete" in system
     assert all(entry.text not in system for entry in (items[0], items[2], items[3]))
     assert folder not in system
     assert json.loads(user) == {
         "folder": folder,
-        "items": [items[i].model_dump() for i in (2, 0, 3)],
+        "items": [items[i].model_dump() | {"truncated": False} for i in (2, 0, 3)],
     }
     assert schema["type"] == "object"
     assert schema["required"] == ["summary"]
@@ -108,6 +109,7 @@ def test_entity_filters_facts_and_keeps_engine_tie_order_and_sources():
                 "date": facts[i].date,
                 "source": facts[i].source.model_dump(mode="json"),
                 "text": facts[i].text,
+                "truncated": False,
             }
             for i in (2, 5, 0)
         ],
@@ -124,7 +126,10 @@ def test_context_measures_exact_serialized_prefix_and_stops_after_truncation():
     summarize_folder("", [first, second, third], model)
     system, _, _, _ = model.completed[0]
     prefix = 'Parlé "ici"\n'
-    expected = [first.model_dump(), {"path": second.path, "text": prefix}]
+    expected = [
+        first.model_dump() | {"truncated": False},
+        {"path": second.path, "text": prefix, "truncated": True},
+    ]
     user_at_limit = json.dumps({"folder": "", "items": expected}, ensure_ascii=False)
     budget = FakeModel.size(system, user_at_limit)
     limited = FakeModel(context_tokens=256 + budget)
@@ -135,11 +140,29 @@ def test_context_measures_exact_serialized_prefix_and_stops_after_truncation():
     assert all(third.path not in candidate for _, candidate in limited.counted)
 
 
+def test_item_cut_to_a_prefix_is_sent_with_truncated_true():
+    whole = item("a.md", "Mara is at the inn.")
+    long = item("b.md", "Mara left the inn and then went home to sleep.")
+    reference = FakeModel()
+    summarize_folder("", [whole, long], reference)
+    system, full_user, _, _ = reference.completed[0]
+    assert [row["truncated"] for row in json.loads(full_user)["items"]] == [False, False]
+    model = FakeModel(context_tokens=256 + FakeModel.size(system, full_user) - 10)
+
+    summarize_folder("", [whole, long], model)
+    [(_, user, _, _)] = model.completed
+    rows = json.loads(user)["items"]
+    assert rows[0] == whole.model_dump() | {"truncated": False}
+    assert rows[1]["truncated"] is True
+    assert long.text.startswith(rows[1]["text"]) and rows[1]["text"] != long.text
+
+
 def test_entity_can_truncate_first_fact_without_losing_provenance():
     entity = Entity(name="Émile", type="person")
     latest = fact("Paris followed by an extended excerpt.", "new.md", "2026-01-01")
     older = fact("X", "old.md", "2025-01-01")
-    expected_fact = {"date": latest.date, "source": latest.source.model_dump(), "text": "Paris"}
+    expected_fact = {"date": latest.date, "source": latest.source.model_dump(), "text": "Paris",
+                     "truncated": True}
     expected = {"entity": entity.model_dump(mode="json"), "facts": [expected_fact]}
     reference = FakeModel()
     summarize_entity(entity, [latest, older], reference)
@@ -162,7 +185,7 @@ def test_keeps_prior_whole_evidence_if_next_item_cannot_even_fit_a_prefix():
 
     assert summarize_folder("", [first, item("b.md", "more")], limited) == "Émile est à Paris."
     assert [json.loads(user)["items"] for _, user, _, _ in limited.completed] == [
-        [first.model_dump()]
+        [first.model_dump() | {"truncated": False}]
     ]
 
 
@@ -172,7 +195,7 @@ def test_only_blank_prefix_fits_never_uses_later_item_or_completes():
     model = FakeModel()
     summarize_folder("", [first], model)
     system, _, _, _ = model.completed[0]
-    blank_payload = {"folder": "", "items": [{"path": first.path, "text": "     "}]}
+    blank_payload = {"folder": "", "items": [{"path": first.path, "text": "     ", "truncated": True}]}
     budget = FakeModel.size(system, json.dumps(blank_payload, ensure_ascii=False))
     limited = FakeModel(context_tokens=256 + budget)
 
