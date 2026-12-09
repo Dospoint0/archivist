@@ -19,7 +19,7 @@ Updated by the lead agent after each module passes.
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
-| CLI and engine | implementation in progress (injectable components) | Claude | 1 | |
+| CLI and engine | written (fake components), 35 unit tests pass; hidden tests + review pending | Claude | 1 | Real model wiring (runtime handles → role adapters) not yet specified; scan DPI awaits benchmark |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
 

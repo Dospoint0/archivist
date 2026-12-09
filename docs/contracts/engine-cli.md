@@ -34,3 +34,66 @@ class Engine:
 ## CLI
 
 `archivist status [ROOT]`, `sync [ROOT]`, `ask [ROOT] QUESTION`, `chat [ROOT]`, `probe [--force]`; one positional to `ask` is the question for last-used root, two are explicit root/question (quote multiword shell questions). No stored root reports a usage error until root supplied. Last scope stored in app-data; `probe` needs no vault and reports proven model evidence or distinct hardware/configuration failure. The first setup that has a confirmed artifact plan may offer exact model acquisition; setup downloads never surprise an offline query without opt-in. `--yes` applies only to a displayed plan. Use stderr for stale notices, faults and progress, as in S-24. `--json` for ask serializes Answer with no human output on stdout; text shows first cited claim as summary and detail lines with exact heading/page/time path, marks partial status and gives nearest note on absence. Exit 0 for any successful answer or sync; exit 1 for runtime or sync errors, 2 for usage and 3 for `status` with a stale index. `chat` exits on EOF or `:quit`. Typer help and version behavior remain supported.
+
+## Public API and test seams
+
+Written by the engine implementer; describes what `archivist.engine` and `archivist.cli` do now. Importing either module loads no model, txtai, llama.cpp or CUDA library.
+
+### Engine construction
+
+```python
+Engine(components: Components | Callable[[], Components] | None = None, *,
+       data_dir: Path | None = None, now: Callable[[], datetime] | None = None)
+```
+
+- `components`: an instance, or a zero-argument factory called lazily the first time a sync step or an ask needs a model (never by `status`, never for a sync with nothing to do). `None` means `default_components`, the real wiring (below).
+- `data_dir`: app-data root (D22); default `platformdirs.user_data_dir("archivist")`. Per vault the engine uses `<data_dir>/vaults/<sha256 of str(resolved root)>/` (same digest as `scan.default_state_path`): `state.json` (scan state, P-11), `facts.json` (FactStore), `index/` (VaultIndex data dir), `indexed.json` (engine record `{file: sha256 of the IndexDocument JSON}` of what the index holds) and `sync.lock`. Tests pass a `tmp_path` directory; nothing else outside the notes folder is written.
+- `now`: clock for the `generated` header of written files (default: current UTC time).
+- Other public names: `Engine.vault_dir(root)`, `Engine.state_path(root)`, `Engine.has_synced(root)` (state file exists; the CLI uses it for the first-sync underscore warning), `read_settings(root)` / `write_settings(root, include_hidden)`, `extractive_check(claim, chunk)` and `NOT_FOUND_TEXT`.
+- Errors: per-item failures are `ArchivistError`, `OSError` or `ValueError` raised by a converter, extraction, summarizer, writer or index step; they become `SyncIssue`s. Anything else (including `archivist.runtime.ModelRuntimeError` and failures entering a model context) propagates out of `sync`/`ask` after the manifest and fact store are saved; nothing is committed.
+- `Engine.close()` closes a cached index and the components (`components.models.close()`); idempotent. `status` never builds components.
+
+### Components (the one injection point)
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class Components:
+    models: ModelSet                                   # all model access
+    open_index: Callable[[Path, EmbeddingProfile], IndexStore] = <lazy archivist.index.open_index>
+    scan_dpi: int                                      # render DPI for scanned PDF pages (D67 benchmark)
+
+@dataclass(frozen=True)
+class AskModels:                                       # the resident ask group (D70, D76)
+    embedding: EmbeddingProfile                        # archivist.index protocol
+    ranker: Ranker                                     # archivist.search protocol
+    answer: AnswerModel                                # archivist.answer protocol
+    support_check: Callable[[Claim, str], bool] | None = None   # only for a D77-qualified group
+
+class ModelSet(Protocol):                              # fakes implement this
+    def model_id(self, role: str) -> str               # profile/model id, no load (writers' `model` field)
+    def speech(self) -> ContextManager[SpeechModel]          # convert.audio protocol
+    def vision(self) -> ContextManager[VisionModel]          # convert.image protocol
+    def extraction(self) -> ContextManager[ExtractionModel]
+    def summarizer(self) -> ContextManager[SummaryModel]
+    def embedding(self) -> ContextManager[EmbeddingProfile]  # indexing during sync
+    def ask(self) -> ContextManager[AskModels]
+    def close(self) -> None
+
+class IndexStore(Protocol):                            # VaultIndex surface the engine uses
+    update(changed, deleted); hybrid(question, *, limit); neighbors(files); chunks_for(files); close()
+```
+
+Each context is one D41 batch: the engine enters `speech`, `vision`, `extraction`, `summarizer`, `embedding` one at a time, in that order, and only when that batch has work. A fake `ModelSet` can record the order of borrows, and fake models return canned JSON / vectors / scores, so full sync and ask flows run without models. `open_index` may be the real txtai `open_index` with a fake embedding profile, or a fake store.
+
+`default_components(data_dir)` (real wiring, lazy): probes hardware, loads the catalog and calls `select_models`; with no selection it raises `ModelRuntimeError` listing the selection issues (the shipped catalog has no proven selections yet). Role adapters that turn `archivist.runtime` llama.cpp handles into the `ModelSet` protocols are not specified by any contract yet, so with a selection it also raises `ModelRuntimeError` naming that gap.
+
+### Engine behaviour notes
+
+- `status(root)`: read-only scan with the stored hidden-file setting; `underscore_names` = user source files whose base name starts with `_` (D60, S-10); `pending_aliases` = D101 proposals from a pure writer plan over the stored facts, each `"<_aliases.md path>: <entity>: <alias>"`.
+- `sync(root, include_hidden=None)`: `None` uses `<root>/.archivist/settings.json` (`{"version": 1, "include_hidden": bool}`, default false); `True`/`False` is written there first (refused with `ArchivistError` if `.archivist` or the file is a symlink or not a regular folder/file). Steps: scan → drop facts of deleted sources → audio batch → PDF text pass → vision batch (images, then scanned PDF pages) → converter companions written via `generated.write_generated` → extraction of changed text notes and fresh converter companions → summarizer (changed/new entities; changed folders and ancestors, deepest first) → `writers.plan`/`writers.write` → manifest and fact store saved → index update with only the documents whose content changed (rebuilds after `IndexCompatibilityError`) → `commit_state` with `{path: hash processed}` for sources whose every step succeeded, plus deleted paths once the index update succeeded. In-process lock per engine plus a non-blocking `flock` on `sync.lock` (another sync of the same vault raises `ArchivistError`).
+- `SyncReport`: `created`/`updated`/`deleted` = new / changed / deleted **sources** whose processing reached every store and whose state was committed; `repaired` = missing generated files (D59) written again; `errors` = per-item `SyncIssue` with `step` one of `scan`, `read`, `convert`, `extract`, `summarize`, `write`, `index`. A source with an issue is never committed, so the next scan still shows it.
+- `ask(root, question)`: blank question or no index yet → `not_found` without loading models. Otherwise one search, `answer.draft_attempt(..., extractive=support_check is None)`, claim *i* checked with `verify.check_claim(claim, [evidence[i]], support_check=...)` where the D77-off callback is the extractive check (raw trimmed claim text == raw trimmed quote, and that quote in the raw chunk). Any failed claim, or no claims, → exactly one retry with the failed claims; then only the second attempt's passing claims count. Result: all pass → `verified`; some → `partial`; none → `not_found` with search's `closest_note`. The opened index is cached per root and reused by follow-up asks (chat) until `sync` or `close`.
+
+### CLI seams
+
+`archivist.cli.app` (Typer). Tests monkeypatch `archivist.cli.app_data_dir` (returns the app-data root; last used root kept in `<app_data>/last_root.json`) and `archivist.cli.make_engine` (returns an `Engine`, closed by the CLI after each command). `probe` calls `archivist.catalog.probe_hardware`, `load_catalog` and `select_models`. Global `--version` prints `archivist <version>`. Exit codes: 0 success (any answer, a sync with no errors, an up-to-date status, a probe with a selection), 1 runtime/sync errors or a probe without a usable selection, 2 usage, 3 `status` with a stale index. Not-found text: `Not found in your notes.` followed by `Closest note: <path>` when known.
