@@ -14,8 +14,8 @@ Updated by the lead agent after each module passes.
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 32/32 (fake model); review in progress | Codex | 1 | Real recall (D93) unmeasured |
 | Summarizer | hidden 32/32 (fake model); review in progress | Codex | 1 | |
-| Writers | phase 1 written + pushed; hidden 58/59 (sort-order fix in progress) | Claude | 1 | Phase 2 = D58 corrections |
-| Index | written + pushed; hidden 69/70 (onnxruntime writes to ~/.cache — fix in progress) | Claude | 1 | |
+| Writers | phase 1 hidden 59/59; review in progress | Claude | 2 | Phase 2 = D58 corrections, _aliases.md warning, edited-aliases stale flag |
+| Index | hidden 70/70; review in progress | Claude | 2 | onnxruntime kept out of txtai import (it writes a telemetry device ID to ~/.cache) |
 | Search | implementation + hidden tests in progress | Claude | 1 | |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
@@ -26,6 +26,8 @@ Updated by the lead agent after each module passes.
 Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Environment
+
+- Open: faster-whisper imports onnxruntime, which writes a telemetry device ID and DB under `~/.cache/Microsoft/DeveloperTools/.onnxruntime` on import. Fix in the audio follow-up (Index already avoids it).
 
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
 - The official llama-cpp-python 0.3.19 cu124 wheel fails to import here: `libcudart.so.12` and `libcublas.so.12` are absent; the system supplies CUDA 13. CTranslate2 detects CUDA, but model inference and actual memory fit are not yet measured. The installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
@@ -129,6 +131,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 | P-100–P-119 | Catalog role, proof of fit, and lifecycle/setup defaults listed in [catalog contract](docs/contracts/catalog.md#provisional-defaults-for-lead-integration) | Do not treat candidate estimates as benchmark results |
 | P-120 | Check distinct same-citation passages until one is supported; reject clearly multi-sentence claims | No arbitrary first-hit veto or multi-sentence summary |
 | P-121 | Draft attempt carries one exact evidence chunk per claim, extracted from the prompt input | Bind verification to the model's actual citation |
+| P-128–P-131 | Extraction grounds entity names and aliases in the source; corrections match aliases too; larger output allowance with split-and-retry on cut-off JSON; Summarizer marks truncated items | Review found invented entities/aliases and silent fact loss |
 | P-127 | Dev venv gets nvidia-cuda-runtime-cu12 and nvidia-cublas-cu12 (NVIDIA pip libs, as torch already uses) on the loader path so the official cu124 llama-cpp-python wheel runs; verified `gpu offload: True` | Unblocks GPU benchmarks without building llama.cpp |
 | P-122–P-124 | Allocate generated pages by stable logical identity before formatting links; use deterministic writer ordering and layouts | Keep links stable through collisions and entity moves |
 | P-125–P-126 | Persist source-scoped corrections against a trusted baseline; keep last good extraction on failure | Preserve user edits and avoid stale or missing provenance |
