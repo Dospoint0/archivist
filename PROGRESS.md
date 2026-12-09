@@ -6,7 +6,7 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | CAT-1..3 done, hidden 113/113; CAT-4/5 runtime + downloads in progress | Codex, Claude | 2 | No measured production models yet |
+| Model catalog and probe | CAT-1..3 done (hidden 113/113); CAT-4/5 runtime + downloads written, 105 unit tests pass; hidden tests + review pending | Codex, Claude | 2 | No real weights loaded yet |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |

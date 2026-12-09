@@ -739,3 +739,21 @@ def _probe_nvidia() -> _NvidiaSnapshot:
         )
         return "unavailable", detail, driver, ()
     return "no_device", _NO_DEVICE, driver, ()
+
+
+_RUNTIME_EXPORTS = frozenset({
+    "DEV_DOWNLOAD_CAP_BYTES", "DownloadConsent", "DownloadPlan", "LlamaCppBackend",
+    "LlamaCppHandle", "LlamaProfileSettings", "ModelHandle", "ModelRuntimeError",
+    "ModelSetupError", "ModelStore", "RuntimeBackend", "RuntimeManager", "RuntimeView",
+    "Transport", "VerifiedArtifact", "download_models", "plan_downloads",
+    "resolve_model_store", "verify_model_files",
+})
+
+
+def __getattr__(name: str) -> object:
+    # CAT-4/CAT-5 live in archivist.runtime; re-export lazily to avoid an import cycle.
+    if name in _RUNTIME_EXPORTS:
+        from archivist import runtime
+
+        return getattr(runtime, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
