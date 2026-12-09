@@ -293,9 +293,11 @@ def test_single_reranker_call_with_raw_texts():
 class FakeNative:
     """Stands in for the llama_cpp C bindings."""
 
+    LLAMA_POOLING_TYPE_RANK = 4  # as in llama_cpp 0.3.19
+
     def __init__(self, *, pooling=4, add_bos=True, add_eos=True, add_sep=True, eos=2,
-                 n_ctx=512, n_batch=512, n_ubatch=512, n_cls_out=1, template=None):
-        self.pooling, self.n_cls_out, self.template = pooling, n_cls_out, template
+                 n_ctx=512, n_batch=512, n_ubatch=512, template=None):
+        self.pooling, self.template = pooling, template
         self.add = (add_bos, add_eos, add_sep)
         self.eos = eos
         self.sizes = (n_ctx, n_batch, n_ubatch)
@@ -304,9 +306,6 @@ class FakeNative:
 
     def llama_pooling_type(self, ctx):
         return self.pooling
-
-    def llama_model_n_cls_out(self, model):
-        return self.n_cls_out
 
     def llama_model_chat_template(self, model, name):
         assert name == b"rerank"
@@ -456,17 +455,79 @@ def test_llama_ranker_eos_falls_back_to_sep(native):
     assert ranker.pair_tokens("a", "b") == [0, handle.vocab["a"], 3, 3, handle.vocab["b"], 3]
 
 
-def test_llama_ranker_never_truncates(native):
+def test_llama_ranker_pair_at_limit_is_scored_whole(native):
     # The limit counts the exact scored sequence, special tokens included:
     # BOS q EOS SEP one two three four EOS = 1 + 1 + 1 + 1 + 4 + 1 = 9 tokens.
     ranker, handle = make_ranker(native, limit=9)
     assert ranker.input_limit == 9
     assert len(ranker.pair_tokens("q", "one two three four")) == 9
     assert ranker.score("q", ["one two three four"]) == (0.0,)  # exactly at the limit
-    assert len(handle.decoded[0]) == 9  # scored in full, not truncated
-    with pytest.raises(RankerError, match="is 10 tokens, above the profile limit 9"):
-        ranker.score("q", ["fits", "one two three four five"])
-    assert len(handle.decoded) == 1  # nothing decoded for the failing batch
+    assert handle.decoded == [ranker.pair_tokens("q", "one two three four")]  # one decode
+
+
+def test_llama_ranker_windows_overlong_chunk_and_takes_max(native):
+    # P-133: question "q" costs 5 tokens with wrapping, so limit 7 leaves 2 per window.
+    ranker, handle = make_ranker(native, limit=7)
+    q = "q"
+    scores = ranker.score(q, ["fits", "a b c q d"])
+    assert scores == (0.0, 1.0)  # windows [a b] [c q] [d] score 0, 1, 0 -> max 1
+    assert all(len(tokens) <= 7 for tokens in handle.decoded)
+    windows = [tokens[4:-1] for tokens in handle.decoded[1:]]  # after BOS q EOS SEP
+    assert windows == [[handle.vocab[w] for w in pair] for pair in (("a", "b"), ("c", "q"), ("d",))]
+    # consecutive, no overlap, nothing dropped
+    assert [t for w in windows for t in w] == [handle.vocab[w] for w in "a b c q d".split()]
+    assert all(tokens[:4] == [0, handle.vocab["q"], 2, 3] for tokens in handle.decoded)
+
+
+def test_llama_ranker_window_max_is_order_independent(native):
+    ranker, _ = make_ranker(native, limit=7)
+    assert ranker.score("q", ["q x y z w"]) == (1.0,)  # best window first
+    assert ranker.score("q", ["x y z w q"]) == (1.0,)  # best window last (short tail)
+
+
+def test_llama_ranker_question_too_long(native):
+    # BOS q1 q2 EOS SEP EOS = 6 tokens: limit 6 leaves no room for passage text.
+    ranker, handle = make_ranker(native, limit=6)
+    with pytest.raises(RankerError, match="question too long for the reranker: 6 tokens"):
+        ranker.score("q1 q2", ["a"])
+    assert handle.decoded == []
+    ranker, handle = make_ranker(native, FakeHandle(), limit=7)  # one token of room is enough
+    assert ranker.score("q1 q2", ["a q1 b"]) == (1.0,)
+    assert len(handle.decoded) == 3
+
+
+@pytest.mark.parametrize("error", [RuntimeError("tokenize failed: -7"), UnicodeEncodeError(
+    "utf-8", "x", 0, 1, "bad")])
+def test_llama_ranker_wraps_tokenizer_failures(native, error):
+    handle = FakeHandle()
+
+    def boom(text, add_bos=True, special=False):
+        raise error
+
+    handle.tokenize = boom
+    ranker, _ = make_ranker(native, handle)
+    with pytest.raises(RankerError, match="tokenization failed") as info:
+        ranker.score("q", ["a"])
+    assert info.value.__cause__ is error
+    assert handle.decoded == []
+
+
+def test_llama_ranker_wraps_unencodable_text(native):
+    ranker, handle = make_ranker(native)
+    with pytest.raises(RankerError, match="tokenization failed") as info:
+        ranker.score("q", ["ok", "lone \ud800 surrogate"])
+    assert isinstance(info.value.__cause__, UnicodeEncodeError)
+    assert handle.decoded == []  # all passages are tokenized before any decode
+    with pytest.raises(RankerError, match="tokenization failed"):
+        ranker.pair_tokens("\udfff", "a")
+
+
+@pytest.mark.parametrize("pooling", [-1, 0, 1, 2, 3])
+def test_llama_ranker_rejects_non_rank_pooling(native, pooling):
+    # P-134: classifier presence cannot be read from n_cls_out; rank pooling is required.
+    native.pooling = pooling
+    with pytest.raises(RankerError, match=f"rank pooling.*got {pooling}"):
+        LlamaRanker(FakeHandle(), input_limit=64)
 
 
 def test_llama_ranker_empty_texts_makes_no_calls(native):
@@ -509,7 +570,6 @@ def test_llama_ranker_bad_limit(native, limit):
     [
         (lambda lib, h: setattr(h.context_params, "embeddings", False), "embedding=True"),
         (lambda lib, h: setattr(lib, "pooling", 1), "rank pooling"),
-        (lambda lib, h: setattr(lib, "n_cls_out", 0), "classifier"),
         (lambda lib, h: setattr(lib, "template", b"{query}{document}"), "template"),
         (lambda lib, h: h.metadata.update({"tokenizer.chat_template.rerank": "x"}), "template"),
         (lambda lib, h: setattr(lib, "sizes", (512, 512, 32)), "capacity 32"),

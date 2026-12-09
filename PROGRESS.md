@@ -12,11 +12,11 @@ Updated by the lead agent after each module passes.
 | Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |
 | Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
-| Entity extraction | hidden 32/32 (fake model); review in progress | Codex | 1 | Real recall (D93) unmeasured |
-| Summarizer | hidden 32/32 (fake model); review in progress | Codex | 1 | |
+| Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
+| Summarizer | hidden 38/38 (fake model); reviewed; fix applied (P-131) | Codex, Claude | 2 | |
 | Writers | phase 1 hidden 59/59; reviewed — fix round queued (see Queued fixes) | Claude | 2 | Phase 2 = D58 corrections |
 | Index | hidden 70/70; reviewed — fix round queued (see Queued fixes) | Claude | 2 | onnxruntime kept out of txtai import |
-| Search | implementation + hidden tests in progress | Claude | 1 | |
+| Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
 | CLI and engine | implementation in progress (injectable components) | Claude | 1 | |

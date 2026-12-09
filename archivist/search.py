@@ -1,6 +1,7 @@
 """Hybrid search, one-hop graph expansion and reranking (docs/contracts/search.md).
 
-SPEC D17, D19, D34, D38, D40, D48; sweep S-13, S-14; provisional P-95, P-96.
+SPEC D17, D19, D34, D38, D40, D48; sweep S-13, S-14; provisional P-95, P-96,
+P-132 to P-135.
 
 Search borrows resident Index and Ranker handles: it never writes files, loads
 models or picks a backend. :class:`LlamaRanker` is the S-13 scoring adapter for a
@@ -166,7 +167,6 @@ def search(
 
 # --- llama.cpp reranker adapter (S-13, P-96) -------------------------------------
 
-_POOLING_RANK = 4  # llama_cpp.LLAMA_POOLING_TYPE_RANK
 _TOKEN_NULL = -1  # llama_cpp.LLAMA_TOKEN_NULL
 _RERANK_TEMPLATE = "tokenizer.chat_template.rerank"
 
@@ -190,8 +190,11 @@ class LlamaRanker:
     limit, counting query, document and the special tokens that wrap them. Each pair
     is formatted like llama.cpp's server rerank (BOS query EOS SEP doc EOS, per the
     vocabulary's add flags), decoded alone and read back as the first classifier
-    output. Inputs are never truncated: a pair above the limit, a runtime failure
-    or a non-finite score raises :class:`RankerError`.
+    output. Inputs are never truncated (P-133): a passage that does not fit with the
+    question is scored in consecutive, non-overlapping token windows that each fit,
+    and its score is the maximum window score. A question that leaves no room for
+    passage tokens, a handle without rank pooling (P-134), a tokenizer or runtime
+    failure (P-135) or a non-finite score raises :class:`RankerError`.
     """
 
     def __init__(self, handle: Any, *, input_limit: int) -> None:
@@ -203,11 +206,14 @@ class LlamaRanker:
         if not handle.context_params.embeddings:
             raise RankerError("reranker handle must be created with embedding=True")
         ctx = handle._ctx.ctx
-        if lib.llama_pooling_type(ctx) != _POOLING_RANK:
-            raise RankerError("reranker handle must use rank pooling (LLAMA_POOLING_TYPE_RANK)")
+        # P-134: rank pooling is the only reliable sign of an attached classifier
+        # head (llama_model_n_cls_out reports 1 even for models without one).
+        pooling = lib.llama_pooling_type(ctx)
+        if pooling != lib.LLAMA_POOLING_TYPE_RANK:
+            raise RankerError(
+                f"reranker handle must use rank pooling (LLAMA_POOLING_TYPE_RANK), got {pooling}"
+            )
         model = handle._model.model
-        if lib.llama_model_n_cls_out(model) < 1:
-            raise RankerError("reranker model has no classifier output")
         metadata = getattr(handle, "metadata", None) or {}
         if _RERANK_TEMPLATE in metadata or lib.llama_model_chat_template(model, b"rerank"):
             raise RankerError("reranker models with a rerank prompt template are not supported")
@@ -237,7 +243,12 @@ class LlamaRanker:
 
     def _tokens(self, text: str) -> list[int]:
         # special=False: passage text can never inject control tokens.
-        return list(self._handle.tokenize(text.encode("utf-8"), add_bos=False, special=False))
+        try:
+            return list(
+                self._handle.tokenize(text.encode("utf-8"), add_bos=False, special=False)
+            )
+        except (RuntimeError, UnicodeError) as exc:  # P-135
+            raise RankerError(f"reranker tokenization failed: {exc}") from exc
 
     def pair_tokens(self, question: str, text: str) -> list[int]:
         """The exact token sequence scored for one pair (llama.cpp ``format_rerank``)."""
@@ -291,11 +302,21 @@ class LlamaRanker:
         if not texts:
             return ()
         query = self._tokens(question)
-        pairs = [self._pair(query, self._tokens(text)) for text in texts]
-        for position, tokens in enumerate(pairs):
-            if len(tokens) > self._limit:
-                raise RankerError(
-                    f"reranker input for passage {position} is {len(tokens)} tokens, "
-                    f"above the profile limit {self._limit}; inputs are never truncated"
-                )
-        return tuple(self._rank(tokens) for tokens in pairs)
+        fixed = len(self._pair(query, []))  # question plus all wrapping tokens
+        room = self._limit - fixed  # passage tokens that fit beside the question
+        if room < 1:
+            raise RankerError(
+                f"question too long for the reranker: {fixed} tokens with special tokens "
+                f"leave no room for passage text within the limit {self._limit}"
+            )
+        docs = [self._tokens(text) for text in texts]  # tokenize everything before decoding
+        return tuple(self._score_doc(query, doc, room) for doc in docs)
+
+    def _score_doc(self, query: list[int], doc: list[int], room: int) -> float:
+        """P-133: one pair if it fits, else the max over consecutive windows of `room` tokens."""
+        if len(doc) <= room:
+            return self._rank(self._pair(query, doc))
+        return max(
+            self._rank(self._pair(query, doc[start : start + room]))
+            for start in range(0, len(doc), room)
+        )
