@@ -457,10 +457,14 @@ def test_llama_ranker_eos_falls_back_to_sep(native):
 
 
 def test_llama_ranker_never_truncates(native):
-    ranker, handle = make_ranker(native, limit=8)
-    assert ranker.input_limit == 8
-    assert ranker.score("q", ["one two three four"]) == (0.0,)  # 1+1+2+4 = 8 tokens
-    with pytest.raises(RankerError, match="above the profile limit 8"):
+    # The limit counts the exact scored sequence, special tokens included:
+    # BOS q EOS SEP one two three four EOS = 1 + 1 + 1 + 1 + 4 + 1 = 9 tokens.
+    ranker, handle = make_ranker(native, limit=9)
+    assert ranker.input_limit == 9
+    assert len(ranker.pair_tokens("q", "one two three four")) == 9
+    assert ranker.score("q", ["one two three four"]) == (0.0,)  # exactly at the limit
+    assert len(handle.decoded[0]) == 9  # scored in full, not truncated
+    with pytest.raises(RankerError, match="is 10 tokens, above the profile limit 9"):
         ranker.score("q", ["fits", "one two three four five"])
     assert len(handle.decoded) == 1  # nothing decoded for the failing batch
 
