@@ -17,5 +17,12 @@ class ConversionError(ArchivistError):
     """A source file could not be converted to text."""
 
 
+class IndexCompatibilityError(ArchivistError):
+    """The stored index has another format or embedding profile, or is unreadable.
+
+    The engine rebuilds the index from source when it sees this (P-93).
+    """
+
+
 class EditedFileError(ArchivistError):
     """A generated file was corrected by the user and must not be overwritten blindly."""

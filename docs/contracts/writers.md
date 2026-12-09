@@ -31,3 +31,118 @@ class WriterPlan(BaseModel):
 - P-124: Entity body format: `**Status:** <line>` (omit when empty), `Your note: <links>` if matches, then `## Mentions` and dated bullet lines, blank lines between blocks. Bare mention displays `mentioned`; location and source may be user file. Folder summary body contains the summarizer output, then `## Contents` and a deterministic sorted wikilink list for notes and subfolders (subfolder link to its summary). Foldername primary, `_foldername` fallback continuing underscores (D14/D60); root basename used. Alias body `# Aliases` title plus sorted `- Name: alias, alias` entries; omit commas for empty list and skip rows without aliases. D100 uses comment `<!-- You may edit this file to correct aliases. -->` in place of regular generated warning. Companion body adds `## Entities` plus one sorted resolved entity link per line; text notes get link-only companions even with no extracted entities, conversion bodies are preserved.
 - P-125: Existing D58 edited generated pages are read as untrusted text, never as commands. Attach to each logical manifest entry the baseline normalized sections (or stable item keys and cached source fingerprint), active corrections, and the exact file hash last seen; store in versioned manifest with backwards-compatible defaults for v1. Compare user changes against baseline, not previous model output guesses. Removed mentions/aliases become stable suppression rules passed to extraction, independent of regeneration; retain explicit replacement content for same source fingerprint, then regenerate and reapply removals on source change (S-8). Rebuild required frontmatter/section markers from trusted data but keep recoverable user text, report every repair. An edited `_aliases.md` is authoritative and immutable by app, and contributes pending alias proposals to status (D101). If structure/correction cannot be recovered without possible data loss, leave the file and report the problem. Save manifest only for files successfully handled; do not claim applied corrections or delete modified descendants if publish failed.
 - P-126: Fact store in per-vault app-data, keyed by source path; replace successful extractions atomically, drop deleted-source facts, preserve last successful extraction on failure. Rebuild pages from effective full facts and drop owned pages with no remaining mentions only after safe corrections reconciliation. Keep pure plan tests independent of persistence, then test collision skips, edited/missing/orphaned outputs and byte-identical user files under repo-scoped fixtures.
+
+## Phase 1 public API
+
+Phase 1 = generation without D58 correction re-application (P-125 comes in phase 2). Written by the Writers implementer; describes exactly what `archivist.writers` and `archivist.facts` do now. All typed objects are pydantic models per common.md (strict, frozen, extra forbidden, tuples). Paths follow P-3.
+
+### Flow (engine or test)
+
+```python
+from archivist.facts import FactStore
+from archivist.scan import Manifest
+from archivist import writers
+
+manifest = Manifest.load(root)
+store = FactStore.load(path)                 # tests: a path under tmp_path; engine: FactStore.default_path(root)
+store.put(extraction_result)                 # per successfully extracted note/companion (P-126)
+snap = writers.snapshot(root, manifest)      # reads only
+p = writers.plan(snap, store.results(), model="m", state=store.writer_state,
+                 statuses={...}, summaries=[...])          # pure, no I/O
+report = writers.write(root, manifest, p, store=store, now=datetime(...))
+manifest.save(); store.save()                # the caller saves both (P-39)
+```
+
+### archivist.facts (app-data fact store, P-126)
+
+```python
+class AliasRow(BaseModel):        name: str; aliases: tuple[str, ...]
+class SavedEntity(BaseModel):     identity: str; name: str; path: str; status: str = ""
+class SavedFolder(BaseModel):     folder: str; summary: str; model: str
+class SavedAliases(BaseModel):    path: str; rows: tuple[AliasRow, ...]   # rows the app last wrote (baseline)
+class WriterState(BaseModel):     entities: tuple[SavedEntity, ...] = (); folders: tuple[SavedFolder, ...] = (); aliases: tuple[SavedAliases, ...] = ()
+
+class FactStore:
+    @staticmethod
+    def default_path(root) -> pathlib.Path        # <platformdirs user_data_dir("archivist")>/vaults/<sha256 of resolved root>/facts.json
+    @classmethod
+    def load(cls, path) -> FactStore              # missing file -> empty store; corrupt/unknown version -> StateError
+    path: pathlib.Path
+    def put(self, result: ExtractionResult) -> None   # replaces everything stored for result.file
+    def get(self, file: str) -> ExtractionResult | None
+    def drop(self, file: str) -> None             # deleted source (D102); no error if absent
+    def retain(self, files: Iterable[str]) -> None    # drop every stored file not in `files`
+    def results(self) -> tuple[ExtractionResult, ...] # sorted by file
+    writer_state: WriterState                     # read/write attribute
+    def save(self) -> None                        # atomic JSON write; creates parent folders
+```
+A failed extraction simply isn't `put`, so the last successful one is kept. The store never writes inside the notes folder unless given such a path.
+
+### archivist.writers
+
+```python
+class CompanionInfo(BaseModel):     # an unedited converter companion found on disk
+    path: str; source: str; source_hash: str; model: str
+    body: str                       # converted body (after title), without a trailing writer `## Entities` section
+class AliasesFile(BaseModel):       # an _aliases.md the user edited (hash != manifest), parsed rows
+    path: str; rows: tuple[AliasRow, ...]
+class VaultSnapshot(BaseModel):
+    root_name: str                  # basename of the notes folder (S-9)
+    sources: tuple[str, ...]        # user source files (scan.md rules: P-8 extensions, hidden, .archivist, symlinks, generated excluded)
+    text_hashes: tuple[tuple[str, str], ...]   # (text note path, sha256) for .md/.markdown/.txt sources
+    folders: tuple[str, ...]        # every visited folder incl. root "" (hidden ones only with include_hidden)
+    taken: tuple[str, ...]          # every existing path below root (files, folders, symlinks), for D60
+    manifest: tuple[ManifestEntry, ...]
+    edited: tuple[str, ...]         # manifest paths on disk whose hash differs from the manifest
+    missing: tuple[str, ...]        # manifest paths not on disk
+    companions: tuple[CompanionInfo, ...]
+    user_aliases: tuple[AliasesFile, ...]
+
+class FolderSummary(BaseModel):     folder: str; text: str; model: str        # Summarizer output (D71, D99)
+class ResolvedEntity(BaseModel):
+    identity: str                   # "entity:<NFC casefold key>", stable (saved in WriterState)
+    name: str; type: str; aliases: tuple[str, ...]
+    facts: tuple[Fact, ...]         # D96 order, deduplicated, Fact.entity rewritten to `name`
+    folder: str                     # D95 lowest common folder
+class RenderedFile(BaseModel):
+    identity: str                   # "companion:<source>", "entity:<key>", "folder:<folder>", "aliases:<folder>"
+    requested_path: str             # physical path chosen by the plan's D60 allocator
+    kind: ManifestKind; title: str; body: str; model: str
+    sources: tuple[str, ...]; source_hash: str | None = None
+    extra: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    links: tuple[str, ...] = ()     # identities of generated pages this body links to
+class PendingAlias(BaseModel):      file: str; entity: str; alias: str        # D101
+class WriterPlan(BaseModel):
+    files: tuple[RenderedFile, ...] # write order: aliases, entity, folder_summary (deepest first), companion
+    stale_owned_paths: tuple[str, ...]  # manifest paths to remove (sorted)
+    pending_aliases: tuple[PendingAlias, ...]
+    kept_edited: tuple[str, ...]    # = snapshot.edited: user-edited generated files, never rewritten/removed in phase 1
+    state: WriterState              # state to persist (planned paths)
+class WriteProblem(BaseModel):      path: str; message: str
+class WriteReport(BaseModel):
+    written: tuple[str, ...]        # actual paths written or already up to date
+    removed: tuple[str, ...]
+    kept_edited: tuple[str, ...]    # plan.kept_edited + files found edited at write/remove time
+    pending_aliases: tuple[PendingAlias, ...]
+    errors: tuple[WriteProblem, ...]
+    state: WriterState              # with actual paths
+
+def snapshot(root, manifest: Manifest, *, include_hidden: bool = False) -> VaultSnapshot   # reads only
+def resolve_entities(snapshot, results, *, state: WriterState = WriterState()) -> tuple[ResolvedEntity, ...]  # pure
+def plan(snapshot, results, *, model: str, state: WriterState = WriterState(),
+         statuses: Mapping[str, str] = {}, summaries: Sequence[FolderSummary] = ()) -> WriterPlan       # pure
+def write(root, manifest, plan, *, store: FactStore | None = None, now: datetime | None = None) -> WriteReport
+def entity_file_name(name: str) -> str      # D103: "_" + sanitized name + ".md"
+```
+
+### Rules implemented
+- **Live facts.** Only results whose `file` is a current source or a manifest companion whose source exists are used (D102).
+- **Merging (D91, P-123).** Names and aliases merge by NFC casefold. Edited `_aliases.md` rows are unioned first. A (name, alias) pair present in the saved baseline of that edited file but absent from the user's row there is suppressed: extraction can't re-join those two (deleting un-merges, moving reassigns, D100). Display name: user row name, else saved name, else the extracted name with the earliest mention. Identity: a saved identity found among the component's keys (smallest if several), else `entity:` + key of the display name. `statuses` and the entity's `status` are keyed by identity; a missing status keeps the saved one (S-6).
+- **Entity page (D95, D96, D98, P-124).** Path `<lowest common folder>/_<name>.md` via D103 (`\ / : * ? " < > | # ^ [ ]` and control characters → `-`, trimmed of spaces/dots, max 100 characters, empty → `entity-<8 hex>`). Header `aliases:` list only when non-empty. Body: `**Status:** …` (omitted when empty), `Your note: [[path|display]], …` (sources whose stem casefold equals the name or an alias, sorted by path), `## Mentions`, then `- YYYY-MM-DD — text — [[file#anchor|display › anchor]]` lines; bare mentions show `mentioned`. Order: date, natural path sort, position; exact duplicates dropped; bare mentions dropped from a note that has a fact for the entity. Anchors: heading text, `Page N`, `HH:MM:SS`. Display of a file: name without a final `.md` (`session3`, `x.m4a`, `notes.txt`). Characters `[ ] |` (and `# ^` in anchors) become spaces.
+- **Generated links (D24, P-123).** `[[<vault path without .md>|<display>]]`, e.g. `[[Campaign/_Grimble|Grimble]]`.
+- **Folder summary (D7, D14, D99, S-9).** Every folder in `snapshot.folders`; path `<folder>/<foldername>.md` (root: `<root_name>.md`), D60 ladder. Title = folder name (root: root_name). Body: summary text (given, else saved, else empty), blank line, `## Contents`, blank line, one `- [[…]]` per source in the folder and per subfolder (link to its summary), sorted naturally by display then path. Manifest sources `(folder,)`.
+- **_aliases.md (D23, D30, D100, D101).** One per folder holding entity pages; title `Aliases`; body first line `<!-- You may edit this file to correct aliases. -->` (the helper's D58 warning stays above the title: open issue, generated.md has no warning override), then `- Name: alias, alias` rows sorted by name, rows without aliases skipped. An edited file is never rewritten or removed; aliases of entities in that folder that the user's rows don't list are reported as `PendingAlias`. Manifest sources `(folder,)`.
+- **Companions (D68, S-7).** Every `.md/.markdown/.txt` source gets `<note>.md` (kind companion, sources `(note,)`, `source_hash` of the note, title = note file name). Body: `## Entities`, blank line, one `- [[entity link]]` per entity extracted from that note (sorted by display name), or empty when none. Converter companions keep header model/source_hash and converted body and get the same `## Entities` section appended when they have entities.
+- **Allocation (D60, P-122).** Kind order aliases, folder_summary, entity, companion; identities keep their current path (saved entity path or manifest entry of the same kind and sources) when it is on the requested name's underscore ladder; otherwise an unclaimed manifest entry of the same kind on the ladder is adopted, else the first name not taken on disk (case/NFC-insensitive), in the manifest or by this plan. Same-kind entity entries of other identities are hidden from `write_generated` during each entity write so it never reuses them. If the write lands elsewhere (race), links in later files are adjusted.
+- **Stale (D15, D102).** Manifest entries not produced by the plan, except converter companions whose source exists, are removed with `remove_generated` after all writes, unless edited (then kept and reported).
+- **Edited files (phase 1).** Never overwritten or removed; `EditedFileError` at write time is reported in `kept_edited`, not raised. Other `ArchivistError`s per file go to `errors`; writing continues.
