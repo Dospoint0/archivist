@@ -153,7 +153,8 @@ def test_exact_grounding_and_source_metadata(location):
     check(note, expected, extract_entities(note, model))
     check(note, True, bool(model.calls))
     for call in model.calls:
-        check(call, 512, call.max_tokens)
+        # Review round 1 (P-130): allowance is max(1024, context_tokens // 4), was 512.
+        check(call, max(1024, model.context_tokens // 4), call.max_tokens)
         schema = json.dumps(call.schema)
         for key in ("entities", "name", "type", "aliases", "mentions", "kind", "text", "quote"):
             check((call, key), True, json.dumps(key) in schema)
@@ -172,8 +173,10 @@ def test_quote_cannot_be_borrowed_from_another_span():
 
 
 def test_merges_names_aliases_and_facts_and_keeps_earliest_bare_mention():
-    early = span("Åsa and Tern met. Tern waved. Åsa drew a map.", 6, heading="Morning")
-    late = span("Åsa drew a map. Åsa found a key. Tern waited.", 123, heading="Evening")
+    # Review round 1 (P-129): aliases must occur in the source, so the alias words are
+    # appended to the spans (quotes and their offsets are unchanged).
+    early = span("Åsa and Tern met. Tern waved. Åsa drew a map. Zed and bob cheered.", 6, heading="Morning")
+    late = span("Åsa drew a map. Åsa found a key. Tern waited. Ada nodded.", 123, heading="Evening")
     note = source(early, late)
 
     def respond(call):
@@ -204,7 +207,8 @@ def test_corrections_are_scoped_even_when_model_ignores_them(scope):
     first = "Élan lit the beacon."
     second = "Élan crossed the bridge."
     landmark = "Élan is a ridge."
-    part = span(f"{first} {second} {landmark}", 12, page=3)
+    # Review round 1 (P-129): aliases must occur in the source, so they are named here.
+    part = span(f"{first} {second} {landmark} Beacon-Curator and Pilot rest.", 12, page=3)
     note = source(part)
     person = Entity(name="Élan", type="person", aliases=("Beacon-Curator", "Pilot"))
     place = Entity(name="Élan", type="place")
@@ -232,8 +236,10 @@ def test_corrections_are_scoped_even_when_model_ignores_them(scope):
     check((note, rule, raw), expected_entities, tuple(sorted(result.entities, key=lambda entry: entry.type)))
     check((note, rule, raw), expected_facts, result.facts)
     if rule.alias:
-        # The uppercase identifier occurs only in the correction, not in source or returned aliases.
-        check((note, rule), True, any(rule.alias.casefold() in (call.system + call.user).casefold() for call in model.calls))
+        # The alias occurs once in the source text; the correction must be shown to the model too,
+        # so some prompt contains it at least twice (case-insensitively).
+        shown = [(call.system + call.user).casefold().count(rule.alias.casefold()) for call in model.calls]
+        check((note, rule, shown), True, any(count >= 2 for count in shown))
     other = source(part, file="Other.md")
     clean = extract_entities(other, model)
     check((other, raw), (person, place), tuple(sorted(clean.entities, key=lambda entry: entry.type)))
@@ -312,7 +318,9 @@ def test_oversized_span_is_fully_processed_with_grounded_window_offsets(mode):
             return re.findall(r"[\ue000-\ue016]", decoded)
 
     part = span(text, 201, timestamp="01:02:03")
-    note = source(part)
+    # Review round 1 (P-128): "Marker" must occur in the source; a separate span grounds it.
+    legend = span("Marker legend.", 2000, timestamp="01:09:00")
+    note = source(part, legend)
 
     def respond(call):
         window = tokens(call.system + "\n" + call.user)
@@ -324,12 +332,14 @@ def test_oversized_span_is_fully_processed_with_grounded_window_offsets(mode):
     def count(system, user):
         return 11 + len(tokens(system + "\n" + user))
 
-    model = FakeModel(respond, context_tokens=512 + 11 + limit, count=count)
+    # Review round 1 (P-130): allowance max(1024, context // 4) = 1024 here (was 512).
+    model = FakeModel(respond, context_tokens=1024 + 11 + limit, count=count)
     result = extract_entities(note, model)
     windows = [tokens(call.system + "\n" + call.user) for call in model.calls]
+    windows = [window for window in windows if window]  # the legend span's call has no units
     check((mode, note), [units[index:index + limit] for index in range(0, len(units), limit)], windows)
     for call in model.calls:
-        check((note, call), (512, True), (call.max_tokens, count(call.system, call.user) + call.max_tokens <= model.context_tokens))
+        check((note, call), (1024, True), (call.max_tokens, count(call.system, call.user) + call.max_tokens <= model.context_tokens))
     expected = ExtractionResult(file=note.file, entities=(Entity(name="Marker", type="item"),), facts=tuple(
         grounded(note, part, "Marker", quote, f"Marker starts at {quote}.", "fact") for quote in units[::limit]
     ))

@@ -14,8 +14,8 @@ Updated by the lead agent after each module passes.
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 32/32 (fake model); review in progress | Codex | 1 | Real recall (D93) unmeasured |
 | Summarizer | hidden 32/32 (fake model); review in progress | Codex | 1 | |
-| Writers | phase 1 hidden 59/59; review in progress | Claude | 2 | Phase 2 = D58 corrections, _aliases.md warning, edited-aliases stale flag |
-| Index | hidden 70/70; review in progress | Claude | 2 | onnxruntime kept out of txtai import (it writes a telemetry device ID to ~/.cache) |
+| Writers | phase 1 hidden 59/59; reviewed — fix round queued (see Queued fixes) | Claude | 2 | Phase 2 = D58 corrections |
+| Index | hidden 70/70; reviewed — fix round queued (see Queued fixes) | Claude | 2 | onnxruntime kept out of txtai import |
 | Search | implementation + hidden tests in progress | Claude | 1 | |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
@@ -32,6 +32,12 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
 - The official llama-cpp-python 0.3.19 cu124 wheel fails to import here: `libcudart.so.12` and `libcublas.so.12` are absent; the system supplies CUDA 13. CTranslate2 detects CUDA, but model inference and actual memory fit are not yet measured. The installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
 - The home directory is read-only to agents: Cargo, uv, interpreter and scratch paths stay inside the repository (`target/cargo-home`, `.uv-cache`, `.python`, `tests/tmp`).
+
+## Queued fixes
+
+- **Writers (review 2026-12-09):** (1) NFD folder names make companions land in a new NFC sibling folder (writers.py:500-501 → generated.py:445/460) — must write next to the on-disk original (D8). (2) Wikilink targets containing `#`, `^`, `|`, `[`, `]` don't resolve (writers.py:285-306, 1013, 1087); folders with non-portable names (e.g. `Q?`) get no generated files while the root summary links to them — owner-level: D60 says never skip (sweep S-35 default: encode/sanitize the generated file name and link to the actual name). (3) Plan→write race can let one entity take another's hidden page name (writers.py:1230-1256). Smaller: exact name must beat NFC/NFD lookalike (602); display name = earliest-mention spelling (719-723, 779); `_aliases.md` must use the D100 comment instead of the warning, before the title (1059-1060; needs a generated-helper option); Phase-1 API doc lists missing fields (95, 97, 184); root name from resolve() (569). Tests missing for lookalikes, symlinks, plan/write races.
+
+- **Index (review 2026-12-09):** (1) `_scratch` changes process-wide SQLite `temp_store_directory` and `tempfile.tempdir` (index.py:398-409) — unsafe with concurrent threads (D26 engine); use per-connection temp settings / explicit dirs instead. (2) Hiding `onnxruntime` in sys.modules during the first txtai import (444-452) can make a concurrent onnxruntime import fail — import txtai once under a global import lock at engine start. (3) Failed updates leak `tmp*.npy` spool files in `<data_dir>/tmp` (692-699) — clean it. (4) No single-writer lock on `data_dir` (678, 692-699, 751) — add a lock file; stale writers must not publish over newer state. (5) Store and check `input_limit`/`prefix_headroom` with the profile ID (544, 725); fsync published files, not just the folder (750).
 
 ## Provisional decisions (lead; owner reviews in batches)
 
@@ -204,4 +210,6 @@ Each item: proposed default — reason. Work is built on the default; a differen
 - S-31. Default: a quote must match inside one cited passage at word boundaries, with at least three word tokens; normalize paired Markdown formatting, not literal punctuation embedded in identifiers — retrieval order does not prove source adjacency.
 - S-32. Default: keep the D64 official cu124 wheel for release, use compatible pre-existing system CUDA libraries only, and keep preparing benchmark inputs and non-GPU paths without changing system files or adding a proprietary runtime dependency — direct import here currently needs CUDA 12 shared libraries.
 - S-33. Default: accept only a nonblank, single-sentence claim for display; reject clear multi-sentence text, tolerating common abbreviations — the opening claim must satisfy D38/D48.
+- S-35. Default: a folder or source with a name that's not portable (e.g. `Q?`, `a:b`) still gets its generated files, under a sanitized name recorded in the manifest, and links point at that actual name — D60 says a generated file is never skipped.
+- S-36. Default: keep `nvidia-cuda-runtime-cu12` and `nvidia-cublas-cu12` (NVIDIA proprietary, redistributable runtime libraries, same family torch already installs via D49) as Linux dependencies so the official llama-cpp-python CUDA wheel (D64) can load — the alternative is a source build against the system CUDA 13 toolkit.
 - S-34. Default: Verify each generated claim against its exact model-selected chunk and require literal claim/quote/source equality for extractive fallback (apart from trimming) — avoids cited chunks the model never saw and meaning-changing Unicode normalization.
