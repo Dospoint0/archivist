@@ -6,20 +6,20 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | probe + pure selection done; hidden 111/113 (scope validation fix in progress) | Codex, Claude | 2 | No measured production models yet |
+| Model catalog and probe | CAT-1..3 done, hidden 113/113; CAT-4/5 runtime + downloads in progress | Codex, Claude | 2 | No measured production models yet |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
 | Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |
 | Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
-| Entity extraction | hidden 32/32 (fake model); review pending | Codex | 1 | Real recall (D93) unmeasured |
-| Summarizer | hidden 32/32 (fake model); review pending | Codex | 1 | |
-| Writers | phase 1 (generation) implementation + hidden tests in progress | Claude | 1 | Phase 2 = D58 corrections |
-| Index | txtai implementation + hidden tests in progress | Claude | 1 | |
-| Search | contract written | | | |
+| Entity extraction | hidden 32/32 (fake model); review in progress | Codex | 1 | Real recall (D93) unmeasured |
+| Summarizer | hidden 32/32 (fake model); review in progress | Codex | 1 | |
+| Writers | phase 1 written + pushed; hidden 58/59 (sort-order fix in progress) | Claude | 1 | Phase 2 = D58 corrections |
+| Index | written + pushed; hidden 69/70 (onnxruntime writes to ~/.cache — fix in progress) | Claude | 1 | |
+| Search | implementation + hidden tests in progress | Claude | 1 | |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
-| CLI | contract written (engine-cli.md) | | | |
+| CLI and engine | implementation in progress (injectable components) | Claude | 1 | |
 | Integration tests | not started | | | after search, answer, verify |
 | Evaluation set | not started | | | book candidates in docs/research/models.md |
 

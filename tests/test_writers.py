@@ -497,3 +497,13 @@ def test_fact_store_corrupt(tmp_path, content):
     path.write_bytes(content)
     with pytest.raises(StateError):
         FactStore.load(path)
+
+
+def test_your_note_links_sorted_by_plain_path_order(tmp_path):
+    v = Vault(tmp_path, {"grimble.md": "a", "Notes/Grim.md": "b", "Grimble.txt": "c",
+                         "Grimbles.md": "d", "n.md": "x"})
+    v.sync([result("n.md", [ent("Grimble", "Grim")], [fact("Grimble", "n.md", "F.")])])
+    line = next(l for l in v.body("_Grimble.md").split("\n") if l.startswith("Your note:"))
+    check("D98 matches in P-3 order",
+          "Your note: [[Grimble.txt|Grimble.txt]], [[Notes/Grim.md|Grim]], [[grimble.md|grimble]]",
+          line)

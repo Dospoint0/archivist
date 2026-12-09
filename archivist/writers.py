@@ -1004,7 +1004,7 @@ def plan(
     for entity in entities:
         status = _one_line(statuses.get(entity.identity, saved_status.get(entity.identity, "")))
         names = {_key(entity.name), *(_key(a) for a in entity.aliases)}
-        own = sorted({s for n in names for s in by_stem.get(n, [])}, key=_natkey)
+        own = sorted({s for n in names for s in by_stem.get(n, [])})  # P-3 plain path order
         blocks = []
         if status:
             blocks.append(f"**Status:** {status}")
