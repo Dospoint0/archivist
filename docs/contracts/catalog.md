@@ -144,3 +144,67 @@ download_models(plan: DownloadPlan, consent: DownloadConsent) -> tuple[VerifiedA
 - [PROGRESS.md](../../PROGRESS.md) records GPU visibility in the owner's terminal and later in lead/Claude workers, but also earlier sandbox failures. Visibility/build compatibility for the eventual benchmark worker is unverified here (no probe or GPU job was run). D64/P-71's official pinned CUDA wheel must actually load the candidate GGUF/MTMD formats under Python 3.12; the research's newer-runtime feature claims do not establish that. Also verify the GGUF rank-pooling adapter against known scores and CUDA placement for each D63 audio backend.
 - No simultaneous benchmark evidence is supplied by the research estimates. A useful triple might not fit below 4 GB at usable contexts, or might require smaller profiles; full placement, repeated queries and peak capture under both support-check modes still need measurement. A run on the 4070 validates the budget, not actual RTX 3050 latency or every driver/build. Do not silently relax the cap or approved accuracy criteria.
 - Exact approved artifact revisions, byte counts and trusted digests still need to be assembled for tested variants, and the candidate bench set may have to be narrowed to satisfy the 30 GB ceiling. D77 paired sourcing results and S-28 evaluation comparability (including selection of the sourcing metric and its decision threshold) are still required before enabling model support checks.
+
+## Public API (CAT-4/5)
+
+Implemented in `archivist.runtime`; every name below is also importable from `archivist.catalog` (lazy re-export). Records are strict, frozen Pydantic models (tuples, `pathlib.Path`).
+
+```text
+ModelSetupError(ArchivistError), ModelRuntimeError(ArchivistError)
+VerifiedArtifact(artifact: Artifact, local_path: Path)
+ModelHandle / RuntimeBackend / RuntimeView   # typing.Protocol, as in CAT-4
+RuntimeManager(catalog, selection, backend, files)   # .ingest(role), .ask(), .close()
+LlamaProfileSettings(model_path: str, n_ctx: int, n_batch: int, n_ubatch: int,
+                     embedding: bool, pooling_type: int | None, flash_attn: bool,
+                     chat_format: str | None, projector_path: str | None,
+                     chat_handler: str | None, min_free_vram_bytes: int)
+LlamaCppBackend(runtime_id: str, settings: Mapping[str, LlamaProfileSettings])  # real loader
+LlamaCppHandle: profile_id, roles, llama (the llama_cpp.Llama; raises after close), close()
+ModelStore(root: Path, mode: developer_repo | app_data | predownloaded)
+DownloadPlan(store, files: tuple[Artifact, ...], total_bytes: int, purpose: str)
+DownloadConsent(plan: DownloadPlan, approved: bool)
+Transport = Callable[[str], Iterable[bytes]]   # url -> chunks; .close() called if present
+DEV_DOWNLOAD_CAP_BYTES = 30_000_000_000
+resolve_model_store(app_data_dir, *, override=None, dev_repo_root=None) -> ModelStore
+verify_model_files(store, files) -> tuple[VerifiedArtifact, ...]
+plan_downloads(store, files, *, purpose) -> DownloadPlan
+download_models(plan, consent, *, transport: Transport | None = None) -> tuple[VerifiedArtifact, ...]
+```
+
+**RuntimeManager.** The constructor does no loading. It raises `ValueError` if the selection names a profile missing from the catalog or one that lacks the role, and `ModelRuntimeError` if `files` misses a selected profile's artifact path, has two records for one path, or holds an artifact that differs from the catalog record. It does not touch `local_path`. `ingest(role)` accepts only roles in `selection.ingest`; `ask()` serves `embedding`, `reranker` and `answer`. Both are context managers that yield a view; `view.roles` lists the served roles, and `view.handle(role)` raises `ModelRuntimeError` for any other role or after the context exits. `backend.load(profile, files, selection.gpu_uuid)` gets that profile's artifacts in `artifact_paths` order. The ask group loads in embedding, reranker, answer order, and a profile shared by roles loads once. A loaded handle must have `profile_id == profile.id`, and its `roles` must include every role served from it and only the profile's roles. Otherwise the manager closes it and raises `ModelRuntimeError`. The resident set is reused when the next borrow needs the same set (the same ingest profile, or the same ask group). Any other borrow first closes every resident handle in reverse load order, then loads. Borrows are exclusive: other threads block, and a nested borrow (or `close()`) from the borrowing thread raises `ModelRuntimeError`. An exception in the `with` body propagates and keeps the residents loaded. Any load exception becomes `ModelRuntimeError` (chained, or re-raised as is if it is already one). Handles loaded in that transition are closed, and nothing stays resident. If a handle's `close()` raises during cleanup or teardown, the manager becomes unusable: every later borrow raises `ModelRuntimeError`. `close()` closes every resident handle and attempts all of them; it raises `ModelRuntimeError` if any close failed. Later borrows raise `ModelRuntimeError`, and a second `close()` is a no-op.
+
+**LlamaCppBackend** (not exercised with real weights in unit tests). It checks steps 1–2 before importing `llama_cpp`; any failure raises `ModelRuntimeError`:
+
+1. `profile.runtime_id` equals the backend's `runtime_id`, and a settings entry exists for `profile.id`.
+2. The given files match `profile.artifact_paths` exactly. Each path is `model_path` or `projector_path`, and `projector_path` is set together with `chat_handler`.
+3. The local bytes revalidate: size, then a cached stat fingerprint or a SHA-256 rehash.
+4. The backend calls `archivist._cuda.preload_cuda12()`, imports `llama_cpp` and requires `llama_supports_gpu_offload()`.
+5. NVML finds the device with that UUID. The device must meet `min_cuda_compute` and `min_free_vram_bytes`, and the host must meet `min_system_ram_bytes`. With several visible devices, `CUDA_DEVICE_ORDER=PCI_BUS_ID` is required and `CUDA_VISIBLE_DEVICES` must be unset.
+6. It loads with `n_gpu_layers=-1`, `split_mode=NONE` and `main_gpu` set to that device. llama.cpp must log `offloaded N/N layers to GPU`; otherwise the backend closes the model and fails. Out-of-memory errors fail too, with no CPU fallback.
+
+**Stores.** `resolve_model_store` raises `ModelSetupError` for an invalid location and never falls back. Paths must be absolute.
+
+- With `dev_repo_root`, `<repo>/models` must be an existing real directory, and the result is `developer_repo` at that root (`app_data_dir` is ignored). An `override` then must be an existing directory that resolves inside `<repo>/models`, and the result is `predownloaded` at the override.
+- Otherwise, an `override` must be an existing directory and gives `predownloaded`.
+- Otherwise the result is `app_data` at `app_data_dir / "models"`, which is not created.
+
+`verify_model_files` returns results in input order, with exact duplicates removed; two different records for one path, or a case/Unicode alias of a path, raise `ValueError`. It raises one `ModelSetupError` that lists every missing file, wrong size, SHA-256 mismatch, non-regular file or symlink that escapes the store. `plan_downloads` is read-only and needs a single-line, nonempty `purpose`. Its plan lists the missing or invalid artifacts sorted by path, with `total_bytes` equal to their sum. On a `predownloaded` store it raises `ModelSetupError` with the details if anything is missing or invalid, and otherwise returns an empty plan.
+
+**download_models.** It raises `ModelSetupError` before any network access or write when:
+
+- `consent.approved` is false or `consent.plan != plan`;
+- the store is `predownloaded`;
+- the store lock `<root>/.download.lock` is held by someone else (no waiting);
+- re-planning under the lock gives a different file list.
+
+An empty plan returns `()` without calling the transport. An `app_data` root is created if missing.
+
+In `developer_repo` mode the ledger is `<root>/DOWNLOADS.md`. Lines before the table must not start with `|`. The table header is exactly `| File | Source | Size (bytes) | Purpose |`, then `| --- | --- | --- | --- |`. Each row is `| <path relative to models/> | <url> | <decimal digits> | <purpose> |`, with `|` written as `\|`. Only blank lines may follow the table. Any other shape, an invalid path or URL, or a missing ledger is a hard stop (`ModelSetupError`).
+
+Accounting:
+
+- **Total.** Distinct (file, url, size) reservations, plus each new plan artifact without an identical row, plus untracked bytes. The download stops if the total exceeds `DEV_DOWNLOAD_CAP_BYTES`; equality is allowed.
+- **Untracked bytes.** Regular files under the root not matched by a row with the same path and size. Leftover staging files count; `DOWNLOADS.md`, `.download.lock` and `.gpu.lock` do not.
+- **Rows.** A row is appended per new artifact before any transfer. An identical existing row is reused, and no row is ever removed.
+
+**Transfer.** Each file streams into `<root>/.staging/` and is aborted as soon as it exceeds `size_bytes`. A file with the exact size and SHA-256 is published with `os.replace`. On a mismatch, truncation or transport error, the staging file is deleted and `ModelSetupError` is raised. Files already published stay. The result lists the plan's files in plan order. The default transport is HTTPS-only `urllib` (https redirects only, no credentials); tests inject a fake transport.

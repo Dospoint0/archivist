@@ -1,0 +1,301 @@
+"""Hybrid search, one-hop graph expansion and reranking (docs/contracts/search.md).
+
+SPEC D17, D19, D34, D38, D40, D48; sweep S-13, S-14; provisional P-95, P-96.
+
+Search borrows resident Index and Ranker handles: it never writes files, loads
+models or picks a backend. :class:`LlamaRanker` is the S-13 scoring adapter for a
+GGUF cross-encoder that the caller has already loaded through llama-cpp-python
+with ``embedding=True`` and rank pooling.
+"""
+
+from __future__ import annotations
+
+import math
+import numbers
+from collections.abc import Sequence
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict
+
+from archivist.errors import ArchivistError
+from archivist.index import IndexHit
+from archivist.types import Passage
+
+__all__ = [
+    "EXPANSION_LIMIT",
+    "HYBRID_LIMIT",
+    "LlamaRanker",
+    "Ranker",
+    "RankerError",
+    "SearchIndex",
+    "SearchResult",
+    "search",
+]
+
+HYBRID_LIMIT = 20  # P-95: hybrid top 20, or top_k if larger
+EXPANSION_LIMIT = 10  # P-95: at most 10 additional chunks from one-hop links
+
+
+class RankerError(ArchivistError, ValueError):
+    """The reranker failed or returned unusable scores; no score is fabricated (P-96)."""
+
+
+@runtime_checkable
+class SearchIndex(Protocol):
+    def hybrid(self, question: str, *, limit: int) -> tuple[IndexHit, ...]: ...
+
+    def neighbors(self, files: Sequence[str]) -> tuple[str, ...]: ...
+
+    def chunks_for(self, files: Sequence[str]) -> tuple[IndexHit, ...]: ...
+
+
+@runtime_checkable
+class Ranker(Protocol):
+    def score(self, question: str, texts: Sequence[str]) -> Sequence[float]: ...
+
+
+class SearchResult(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    passages: tuple[Passage, ...]
+    closest_note: str | None
+
+
+_EMPTY = SearchResult(passages=(), closest_note=None)
+
+
+# --- search (P-95, P-96) ----------------------------------------------------------
+
+
+def _hits(values: object, what: str) -> tuple[IndexHit, ...]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(f"index {what} must return a sequence of IndexHit")
+    if not all(isinstance(value, IndexHit) for value in values):
+        raise TypeError(f"index {what} must return only IndexHit objects")
+    return tuple(values)
+
+
+def _files(values: object) -> tuple[str, ...]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise TypeError("index neighbors must return a sequence of paths")
+    if not all(isinstance(value, str) for value in values):
+        raise TypeError("index neighbors must return only str paths")
+    return tuple(values)
+
+
+def _scores(values: object, count: int) -> tuple[float, ...]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise RankerError(f"reranker must return a sequence of scores, got {type(values).__name__}")
+    if len(values) != count:
+        raise RankerError(f"reranker returned {len(values)} scores for {count} candidates")
+    scores: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise RankerError(f"reranker returned a non-numeric score: {value!r}")
+        score = float(value)
+        if not math.isfinite(score):
+            raise RankerError(f"reranker returned a non-finite score: {value!r}")
+        scores.append(score)
+    return tuple(scores)
+
+
+def _closest_note(hit: IndexHit) -> str | None:
+    """S-14: a user note's own path, or the source behind a companion; never entity/summary."""
+    document = hit.document
+    if document.kind == "note":
+        return document.file
+    if document.kind == "companion" and document.source_file is not None:
+        return document.source_file
+    return None
+
+
+def search(
+    question: str, index: SearchIndex, reranker: Ranker, *, top_k: int = 8
+) -> SearchResult:
+    """Retrieve, expand along explicit links once, rerank and keep the best `top_k`."""
+    if not isinstance(question, str):
+        raise TypeError("question must be a str")
+    if isinstance(top_k, bool) or not isinstance(top_k, int):
+        raise TypeError("top_k must be an int")
+    if top_k < 1:
+        raise ValueError(f"top_k must be a positive integer, got {top_k}")
+    if not question.strip():
+        return _EMPTY
+
+    limit = max(HYBRID_LIMIT, top_k)
+    candidates: list[IndexHit] = []
+    selected: set[str] = set()
+    for hit in _hits(index.hybrid(question, limit=limit), "hybrid")[:limit]:
+        if hit.chunk.id not in selected:  # keep the first occurrence
+            selected.add(hit.chunk.id)
+            candidates.append(hit)
+    if not candidates:
+        return _EMPTY
+
+    seeds = tuple(sorted({hit.chunk.file for hit in candidates}))
+    linked = tuple(sorted(set(_files(index.neighbors(seeds)))))
+    if linked:
+        added = 0
+        for hit in _hits(index.chunks_for(linked), "chunks_for"):
+            if added == EXPANSION_LIMIT:
+                break
+            if hit.chunk.id not in selected:
+                selected.add(hit.chunk.id)
+                candidates.append(hit)
+                added += 1
+
+    texts = [hit.chunk.text for hit in candidates]
+    scores = _scores(reranker.score(question, texts), len(candidates))
+    order = sorted(range(len(candidates)), key=lambda i: (-scores[i], i))[:top_k]
+
+    passages = tuple(
+        Passage(
+            file=candidates[i].chunk.file,
+            location=candidates[i].chunk.location,
+            text=candidates[i].chunk.text,
+            score=scores[i],
+        )
+        for i in order
+    )
+    closest = next(
+        (note for note in (_closest_note(candidates[i]) for i in order) if note is not None),
+        None,
+    )
+    return SearchResult(passages=passages, closest_note=closest)
+
+
+# --- llama.cpp reranker adapter (S-13, P-96) -------------------------------------
+
+_POOLING_RANK = 4  # llama_cpp.LLAMA_POOLING_TYPE_RANK
+_TOKEN_NULL = -1  # llama_cpp.LLAMA_TOKEN_NULL
+_RERANK_TEMPLATE = "tokenizer.chat_template.rerank"
+
+
+def _native() -> Any:
+    """The llama_cpp C bindings; imported lazily so importing this module loads nothing."""
+    from archivist._cuda import preload_cuda12
+
+    preload_cuda12()
+    import llama_cpp
+
+    return llama_cpp
+
+
+class LlamaRanker:
+    """Score (question, passage) pairs with a GGUF cross-encoder via llama-cpp-python.
+
+    `handle` is a resident ``llama_cpp.Llama`` created by the caller with
+    ``embedding=True`` and ``pooling_type=LLAMA_POOLING_TYPE_RANK``; this class never
+    loads a model. `input_limit` is the selected profile's exact reranker token
+    limit, counting query, document and the special tokens that wrap them. Each pair
+    is formatted like llama.cpp's server rerank (BOS query EOS SEP doc EOS, per the
+    vocabulary's add flags), decoded alone and read back as the first classifier
+    output. Inputs are never truncated: a pair above the limit, a runtime failure
+    or a non-finite score raises :class:`RankerError`.
+    """
+
+    def __init__(self, handle: Any, *, input_limit: int) -> None:
+        if isinstance(input_limit, bool) or not isinstance(input_limit, int):
+            raise TypeError("input_limit must be an int")
+        if input_limit < 1:
+            raise ValueError(f"input_limit must be positive, got {input_limit}")
+        lib = _native()
+        if not handle.context_params.embeddings:
+            raise RankerError("reranker handle must be created with embedding=True")
+        ctx = handle._ctx.ctx
+        if lib.llama_pooling_type(ctx) != _POOLING_RANK:
+            raise RankerError("reranker handle must use rank pooling (LLAMA_POOLING_TYPE_RANK)")
+        model = handle._model.model
+        if lib.llama_model_n_cls_out(model) < 1:
+            raise RankerError("reranker model has no classifier output")
+        metadata = getattr(handle, "metadata", None) or {}
+        if _RERANK_TEMPLATE in metadata or lib.llama_model_chat_template(model, b"rerank"):
+            raise RankerError("reranker models with a rerank prompt template are not supported")
+        capacity = min(lib.llama_n_ctx(ctx), lib.llama_n_batch(ctx), lib.llama_n_ubatch(ctx))
+        if input_limit > capacity:
+            raise RankerError(
+                f"input_limit {input_limit} exceeds the loaded context's capacity {capacity} "
+                "(n_ctx, n_batch and n_ubatch must all cover one pair)"
+            )
+
+        vocab = handle._model.vocab
+        eos = lib.llama_vocab_eos(vocab)
+        if eos == _TOKEN_NULL:
+            eos = lib.llama_vocab_sep(vocab)
+        self._lib = lib
+        self._handle = handle
+        self._limit = input_limit
+        self._bos = lib.llama_vocab_bos(vocab) if lib.llama_vocab_get_add_bos(vocab) else None
+        self._eos = eos if lib.llama_vocab_get_add_eos(vocab) else None
+        self._sep = lib.llama_vocab_sep(vocab) if lib.llama_vocab_get_add_sep(vocab) else None
+        if _TOKEN_NULL in (self._bos, self._eos, self._sep):
+            raise RankerError("reranker vocabulary requests a special token it does not define")
+
+    @property
+    def input_limit(self) -> int:
+        return self._limit
+
+    def _tokens(self, text: str) -> list[int]:
+        # special=False: passage text can never inject control tokens.
+        return list(self._handle.tokenize(text.encode("utf-8"), add_bos=False, special=False))
+
+    def pair_tokens(self, question: str, text: str) -> list[int]:
+        """The exact token sequence scored for one pair (llama.cpp ``format_rerank``)."""
+        return self._pair(self._tokens(question), self._tokens(text))
+
+    def _pair(self, query: list[int], doc: list[int]) -> list[int]:
+        tokens: list[int] = []
+        if self._bos is not None:
+            tokens.append(self._bos)
+        tokens.extend(query)
+        if self._eos is not None:
+            tokens.append(self._eos)
+        if self._sep is not None:
+            tokens.append(self._sep)
+        tokens.extend(doc)
+        if self._eos is not None:
+            tokens.append(self._eos)
+        return tokens
+
+    def _rank(self, tokens: list[int]) -> float:
+        handle = self._handle
+        ctx, batch = handle._ctx, handle._batch
+        try:
+            ctx.kv_cache_clear()
+            batch.reset()
+            batch.add_sequence(tokens, 0, False)
+            ctx.decode(batch)
+            values = self._lib.llama_get_embeddings_seq(ctx.ctx, 0)
+            if not values:
+                raise RankerError("llama.cpp returned no rank output")
+            score = float(values[0])
+        except RankerError:
+            raise
+        except Exception as exc:  # runtime failure: never fabricate a score
+            raise RankerError(f"llama.cpp reranking failed: {exc}") from exc
+        finally:
+            batch.reset()
+            ctx.kv_cache_clear()
+            handle.reset()
+        if not math.isfinite(score):
+            raise RankerError(f"llama.cpp returned a non-finite rank score: {score}")
+        return score
+
+    def score(self, question: str, texts: Sequence[str]) -> tuple[float, ...]:
+        if not isinstance(question, str):
+            raise TypeError("question must be a str")
+        if isinstance(texts, (str, bytes, bytearray)) or not isinstance(texts, Sequence):
+            raise TypeError("texts must be a sequence of str")
+        if not all(isinstance(text, str) for text in texts):
+            raise TypeError("texts must contain only str")
+        if not texts:
+            return ()
+        query = self._tokens(question)
+        pairs = [self._pair(query, self._tokens(text)) for text in texts]
+        for position, tokens in enumerate(pairs):
+            if len(tokens) > self._limit:
+                raise RankerError(
+                    f"reranker input for passage {position} is {len(tokens)} tokens, "
+                    f"above the profile limit {self._limit}; inputs are never truncated"
+                )
+        return tuple(self._rank(tokens) for tokens in pairs)
