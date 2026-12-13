@@ -92,6 +92,10 @@ the SHA-256 of the per-file SHA-256 listing (which includes relative paths):
 (cd tests/fixtures/evaluation/vault && LC_ALL=C sh -c 'sha256sum alice/chapter-*.md fairnilee/chapter-*.md' | sha256sum)
 ```
 
+## Labels
+
+`questions.jsonl` has 40 questions per book: 28 single-source, 8 cross-chapter and 4 unanswerable. Expected facts have sources with verbatim quotes, for 89 source records. `entities.jsonl` has 192 chapter-scoped entity labels (120 Alice, 72 Fairnilee). Gold entity identities are hand-labelled; the input may wrap a name or emphasize it in Markdown. These fixtures do not report model accuracy. Offline checks in `tests/test_evaluation_data.py` enforce corpus counts, coverage and verbatim question evidence.
+
 ## Media for future integration (not included)
 
 Both LibriVox catalog pages link to the matching eBook IDs above. Each section

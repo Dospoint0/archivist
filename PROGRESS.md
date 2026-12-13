@@ -21,7 +21,7 @@ Updated by the lead agent after each module passes.
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
 | CLI and engine | written (fake components), 35 unit tests pass; hidden tests + review pending | Claude | 1 | Real model wiring (runtime handles → role adapters) not yet specified; scan DPI awaits benchmark |
 | Integration tests | offline contract and black-box tests in progress | subagent | 1 | Real-model runs tracked separately |
-| Evaluation set | verified 25-chapter text snapshot; labels in progress | subagents | 1 | D85 texts and media provenance in `tests/fixtures/evaluation/README.md` |
+| Evaluation set | verified 25 chapters, 80 questions and 192 entity labels; real scoring pending | subagents | 2 | D85 texts, label checks, and media provenance in `tests/fixtures/evaluation/README.md` |
 
 Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
