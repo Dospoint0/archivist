@@ -30,7 +30,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 - Index and speech startup set `ORT_DISABLE_TELEMETRY=1` before dependency imports. The speech loaders and repo benchmark commands also disable the CUDA driver's disk cache rather than writing into the home directory.
 
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
-- The system supplies CUDA 13; the official llama-cpp-python 0.3.19 cu124 wheel uses the CUDA 12 runtime and cuBLAS from the owner-approved NVIDIA pip packages (S-36). GPU offload capability was detected; actual inference and memory fit are not yet measured. CTranslate2 detects CUDA, and the installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
+- The system supplies CUDA 13; the official llama-cpp-python 0.3.19 cu124 wheel uses the CUDA 12 runtime and cuBLAS from the owner-approved NVIDIA pip packages (S-36). Real constrained JSON generation passed; [preliminary GGUF runs](docs/research/bench-gguf-results.md) have not qualified a release model set. Both speech backends initialize CUDA; pywhispercpp’s private CUDA wheel was built in repo scratch (`tests/tmp/audio-cuda.UZcUgo/wheel-final/`), not installed over the default venv wheel. Verified artifact acquisition is budgeted and logged; timeouts have delayed the full D63 comparison.
 - The home directory is read-only to agents: Cargo, uv, interpreter and scratch paths stay inside the repository (`target/cargo-home`, `.uv-cache`, `.python`, `tests/tmp`).
 
 ## Queued fixes
