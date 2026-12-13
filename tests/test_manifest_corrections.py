@@ -21,11 +21,12 @@ FINGERPRINT = "sha256:" + "a" * 64
 ACCEPTED = "sha256:" + "b" * 64
 
 
-def _write_manifest(root, entry):
+def _write_manifest(root, entry, **root_fields):
     path = Manifest(root).path
     path.parent.mkdir(exist_ok=True)
     path.write_text(
-        json.dumps({"version": 1, "files": {"_Grimble.md": entry}}), encoding="utf-8"
+        json.dumps({"version": 1, "files": {"_Grimble.md": entry}, **root_fields}),
+        encoding="utf-8",
     )
 
 
@@ -59,6 +60,17 @@ def test_round_trip_full_correction_and_legacy_entry(tmp_path):
             ),
         ),
         identity="aliases:",
+        title="Aliases ☕",
+        header=(("model", "Writer"), ("aliases", ("Café", "Grim"))),
+        mention_rules=(
+            (
+                "- Grimble mentioned in café",
+                CorrectionRemoval(section="mentions", key="line", source="note.md"),
+            ),
+        ),
+        alias_rules=(CorrectionRemoval(section="aliases", key="caf", alias="Café"),),
+        companion_entities=True,
+        alias_rows=(("Grimble", ("Grim", "Café")),),
     )
     assert correction.removals[0].source == "Sessions/Café.md"
     entry = ManifestEntry(
@@ -72,6 +84,7 @@ def test_round_trip_full_correction_and_legacy_entry(tmp_path):
     manifest.save()
     disk = json.loads(manifest.path.read_text(encoding="utf-8"))
     assert disk["version"] == 1
+    assert "retired_corrections" not in disk
     assert "correction" not in disk["files"][legacy.path]
     assert disk["files"][entry.path]["correction"] == correction.model_dump(
         mode="json", exclude_none=True
@@ -104,6 +117,36 @@ def test_scan_uses_entry_hash_without_interpreting_correction(tmp_path):
     assert Manifest.load(tmp_path).get(file.name) == entry
 
 
+def test_retired_rules_round_trip_without_owning_a_path(tmp_path):
+    (tmp_path / "note.md").write_text("ordinary note\n", encoding="utf-8")
+    state = CorrectionState(
+        baseline_body="## Mentions",
+        removals=(CorrectionRemoval(section="mentions", key="rule", source="note.md"),),
+    )
+    other = CorrectionState(baseline_body="", alias_rows=())
+    manifest = Manifest(tmp_path)
+    manifest.retire_correction("note.md", state)
+    manifest.retire_correction("entity:grimble", other)
+    manifest.save()
+
+    disk = json.loads(manifest.path.read_text(encoding="utf-8"))
+    assert disk["files"] == {}
+    assert disk["retired_corrections"]["entity:grimble"]["alias_rows"] == []
+    manifest = Manifest.load(tmp_path)
+    assert manifest.entries() == ()
+    assert manifest.retired_corrections() == (("entity:grimble", other), ("note.md", state))
+    result = scan(tmp_path, state_path=tmp_path / ".archivist" / "state.json")
+    assert result.new == ("note.md",)
+    assert not (result.edited or result.missing or result.orphaned)
+
+    manifest.forget_retired_correction("note.md")
+    manifest.forget_retired_correction("entity:grimble")
+    manifest.forget_retired_correction("already absent")
+    manifest.save()
+    assert "retired_corrections" not in json.loads(manifest.path.read_text(encoding="utf-8"))
+    assert Manifest.load(tmp_path).retired_corrections() == ()
+
+
 def _correction(**fields):
     return {"correction": {"baseline_body": "", **fields}}
 
@@ -125,6 +168,14 @@ def _correction(**fields):
         _correction(
             replacements=[{"section": "s", "text": "x", "source_fingerprint": "bogus"}]
         ),
+        _correction(title=["Title"]),
+        _correction(header=[["aliases", ["valid", 7]]]),
+        _correction(header=[["model", "Writer", "extra"]]),
+        _correction(mention_rules=[["line", ["mentions", "key"]]]),
+        _correction(mention_rules=[["line", {"section": "s", "key": "k", "extra": 0}]]),
+        _correction(alias_rules=[{"section": "s", "key": "k", "source": "../note.md"}]),
+        _correction(companion_entities="true"),
+        _correction(alias_rows=[["Name", "must be a list"]]),
     ],
 )
 def test_invalid_metadata_rejected_by_rust(tmp_path, entry_fields):
@@ -136,11 +187,30 @@ def test_invalid_metadata_rejected_by_rust(tmp_path, entry_fields):
         scan(tmp_path, state_path=tmp_path / ".archivist" / "state.json")
 
 
+@pytest.mark.parametrize(
+    "root_fields",
+    [
+        {"unknown_root_key": {}},
+        {"retired_corrections": None},
+        {"retired_corrections": [["entity:a", {"baseline_body": ""}]]},
+        {"retired_corrections": {"": {"baseline_body": ""}}},
+        {"retired_corrections": {"entity:a": None}},
+        {"retired_corrections": {"entity:a": {"baseline_body": "", "extra": 0}}},
+    ],
+)
+def test_invalid_retired_metadata_rejected_by_rust(tmp_path, root_fields):
+    _write_manifest(tmp_path, {"kind": "entity", "hash": ACCEPTED}, **root_fields)
+    with pytest.raises(ManifestError):
+        Manifest.load(tmp_path)
+    with pytest.raises(ManifestError):
+        scan(tmp_path, state_path=tmp_path / ".archivist" / "state.json")
+
+
 def test_old_native_extension_reports_rebuild_required(tmp_path, monkeypatch):
     from archivist import _core
 
     manifest = Manifest(tmp_path)
-    monkeypatch.delattr(_core, "_manifest_has_corrections")
+    monkeypatch.setattr(_core, "_manifest_has_corrections", True)  # revision 1
     with pytest.raises(ArchivistError, match="native .* out of date; rebuild"):
         manifest.save()
     assert not manifest.path.exists()

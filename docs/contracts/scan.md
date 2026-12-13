@@ -28,6 +28,12 @@ class CorrectionState(BaseModel):
     removals: tuple[CorrectionRemoval, ...] = ()
     replacements: tuple[CorrectionReplacement, ...] = ()
     identity: str | None = None
+    title: str | None = None
+    header: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    mention_rules: tuple[tuple[str, CorrectionRemoval], ...] = ()
+    alias_rules: tuple[CorrectionRemoval, ...] = ()
+    companion_entities: bool = False
+    alias_rows: tuple[tuple[str, tuple[str, ...]], ...] | None = None
 
 class ManifestEntry(BaseModel):
     path: str                      # vault-relative path of the generated file (actual name, D60)
@@ -66,6 +72,9 @@ class Manifest:
     def record(self, entry: ManifestEntry) -> None   # insert or replace by path
     def remove(self, path: str) -> None              # no error if absent
     def entries(self) -> tuple[ManifestEntry, ...]   # sorted by path
+    def retire_correction(self, identity: str, state: CorrectionState) -> None
+    def retired_corrections(self) -> tuple[tuple[str, CorrectionState], ...]  # sorted by identity
+    def forget_retired_correction(self, identity: str) -> None
     def save(self) -> None                           # atomic write; creates <root>/.archivist/ if needed
 ```
 

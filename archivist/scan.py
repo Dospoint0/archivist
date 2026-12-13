@@ -109,6 +109,12 @@ class CorrectionState(BaseModel):
     removals: tuple[CorrectionRemoval, ...] = ()
     replacements: tuple[CorrectionReplacement, ...] = ()
     identity: str | None = None
+    title: str | None = None
+    header: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    mention_rules: tuple[tuple[str, CorrectionRemoval], ...] = ()
+    alias_rules: tuple[CorrectionRemoval, ...] = ()
+    companion_entities: bool = False
+    alias_rows: tuple[tuple[str, tuple[str, ...]], ...] | None = None
 
 
 class ManifestEntry(BaseModel):
@@ -165,7 +171,7 @@ def _core_errors() -> Iterator[None]:
 
 
 def _require_manifest_core() -> None:
-    if not getattr(_core, "_manifest_has_corrections", False):
+    if getattr(_core, "_manifest_has_corrections", 0) != 2:
         raise ArchivistError(
             "The native archivist._core extension is out of date; "
             "rebuild it from the same checkout as archivist.scan."
@@ -299,6 +305,7 @@ class Manifest:
         self._root = _root(root)
         self._entries: dict[str, ManifestEntry] = {}
         self._stats: dict[str, tuple[int, int]] = {}
+        self._retired: dict[str, CorrectionState] = {}
         for entry in entries:
             self.record(entry)
 
@@ -317,7 +324,7 @@ class Manifest:
         root_path = _root(root)
         _require_manifest_core()
         with _core_errors():
-            rows = _core.load_manifest(str(root_path))
+            rows, retired = _core.load_manifest(str(root_path))
         manifest = cls(root_path)
         for path, kind, hash_, sources, size, mtime_ns, correction_json in rows:
             try:
@@ -340,6 +347,15 @@ class Manifest:
             manifest._entries[entry.path] = entry
             if size is not None and mtime_ns is not None:
                 manifest._stats[entry.path] = (size, mtime_ns)
+        for identity, correction_json in retired:
+            try:
+                manifest._retired[identity] = CorrectionState.model_validate_json(
+                    correction_json
+                )
+            except ValidationError as exc:
+                raise ManifestError(
+                    f"invalid retired correction {identity!r} in {root_path}: {exc}"
+                ) from None
         return manifest
 
     def get(self, path: str) -> ManifestEntry | None:
@@ -371,6 +387,24 @@ class Manifest:
         """All entries, sorted by path."""
         return tuple(self._entries[p] for p in sorted(self._entries))
 
+    def retire_correction(self, identity: str, state: CorrectionState) -> None:
+        """Remember a correction by logical identity, without owning a path."""
+        if not isinstance(identity, str):
+            raise TypeError("retired correction identity must be a string")
+        if not identity:
+            raise ValueError("retired correction identity must not be empty")
+        if not isinstance(state, CorrectionState):
+            raise TypeError(f"expected CorrectionState, got {type(state).__name__}")
+        self._retired[identity] = state
+
+    def retired_corrections(self) -> tuple[tuple[str, CorrectionState], ...]:
+        """Return retired corrections in logical identity order."""
+        return tuple(sorted(self._retired.items()))
+
+    def forget_retired_correction(self, identity: str) -> None:
+        """Forget the retired correction for an identity; no error if absent."""
+        self._retired.pop(identity, None)
+
     def save(self) -> None:
         """Atomically write the manifest; creates `<root>/.archivist/` if needed.
 
@@ -389,8 +423,12 @@ class Manifest:
             rows.append(
                 (e.path, e.kind, e.hash, list(e.sources), size, mtime_ns, correction_json)
             )
+        retired = [
+            (identity, state.model_dump_json(exclude_defaults=True))
+            for identity, state in self.retired_corrections()
+        ]
         with _core_errors():
-            _core.save_manifest(str(_root(self._root)), rows)
+            _core.save_manifest(str(_root(self._root)), rows, retired)
 
     def __len__(self) -> int:
         return len(self._entries)
