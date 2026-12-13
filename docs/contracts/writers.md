@@ -84,6 +84,8 @@ A failed extraction simply isn't `put`, so the last successful one is kept. The 
 class CompanionInfo(BaseModel):     # an unedited converter companion found on disk
     path: str; source: str; source_hash: str; model: str
     body: str                       # converted body (after title), without a trailing writer `## Entities` section
+    title: str                      # converter title
+    extra: tuple[tuple[str, str | tuple[str, ...]], ...] = ()  # header fields such as language
 class AliasesFile(BaseModel):       # an _aliases.md the user edited (hash != manifest), parsed rows
     path: str; rows: tuple[AliasRow, ...]
 class VaultSnapshot(BaseModel):
@@ -97,6 +99,8 @@ class VaultSnapshot(BaseModel):
     missing: tuple[str, ...]        # manifest paths not on disk
     companions: tuple[CompanionInfo, ...]
     user_aliases: tuple[AliasesFile, ...]
+    physical_paths: tuple[tuple[str, str], ...]  # differing logical-to-physical spellings
+    root_binding: tuple[str, int, int] | None   # resolved root, device, inode
 
 class FolderSummary(BaseModel):     folder: str; text: str; model: str        # Summarizer output (D71, D99)
 class ResolvedEntity(BaseModel):
@@ -111,6 +115,9 @@ class RenderedFile(BaseModel):
     sources: tuple[str, ...]; source_hash: str | None = None
     extra: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
     links: tuple[str, ...] = ()     # identities of generated pages this body links to
+    contributors: tuple[str, ...] = ()  # original sources for entity write errors
+    previous_entities: tuple[SavedEntity, ...] = ()  # including absorbed merge members
+    link_section_at: int = 0       # start of writer-authored link section within body
 class PendingAlias(BaseModel):      file: str; entity: str; alias: str        # D101
 class WriterPlan(BaseModel):
     files: tuple[RenderedFile, ...] # write order: aliases, entity, folder_summary (deepest first), companion
@@ -118,7 +125,11 @@ class WriterPlan(BaseModel):
     pending_aliases: tuple[PendingAlias, ...]
     kept_edited: tuple[str, ...]    # = snapshot.edited: user-edited generated files, never rewritten/removed in phase 1
     state: WriterState              # state to persist (planned paths)
-class WriteProblem(BaseModel):      path: str; message: str
+    previous: WriterState          # pre-plan identity state, used when revalidating writes
+    manifest: tuple[ManifestEntry, ...]  # ownership expected at publication
+    physical_paths: tuple[tuple[str, str], ...]
+    root_binding: tuple[str, int, int] | None
+class WriteProblem(BaseModel):      path: str; message: str; sources: tuple[str, ...] = ()
 class WriteReport(BaseModel):
     written: tuple[str, ...]        # actual paths written or already up to date
     removed: tuple[str, ...]
@@ -138,11 +149,23 @@ def entity_file_name(name: str) -> str      # D103: "_" + sanitized name + ".md"
 ### Rules implemented
 - **Live facts.** Only results whose `file` is a current source or a manifest companion whose source exists are used (D102).
 - **Merging (D91, P-123).** Names and aliases merge by NFC casefold. Edited `_aliases.md` rows are unioned first. A (name, alias) pair present in the saved baseline of that edited file but absent from the user's row there is suppressed: extraction can't re-join those two (deleting un-merges, moving reassigns, D100). Display name: user row name, else saved name, else the extracted name with the earliest mention. Identity: a saved identity found among the component's keys (smallest if several), else `entity:` + key of the display name. `statuses` and the entity's `status` are keyed by identity; a missing status keeps the saved one (S-6).
-- **Entity page (D95, D96, D98, P-124).** Path `<lowest common folder>/_<name>.md` via D103 (`\ / : * ? " < > | # ^ [ ]` and control characters → `-`, trimmed of spaces/dots, max 100 characters, empty → `entity-<8 hex>`). Header `aliases:` list only when non-empty. Body: `**Status:** …` (omitted when empty), `Your note: [[path|display]], …` (sources whose stem casefold equals the name or an alias, sorted by path in plain Python string order, P-3), `## Mentions`, then `- YYYY-MM-DD — text — [[file#anchor|display › anchor]]` lines; bare mentions show `mentioned`. Order: date, natural path sort, position; exact duplicates dropped; bare mentions dropped from a note that has a fact for the entity. Anchors: heading text, `Page N`, `HH:MM:SS`. Display of a file: name without a final `.md` (`session3`, `x.m4a`, `notes.txt`). Characters `[ ] |` (and `# ^` in anchors) become spaces.
+- **Entity page (D95, D96, D98, P-124).** Path `<lowest common folder>/_<name>.md` via D103 (`\ / : * ? " < > | # ^ [ ]` and control characters → `-`, trimmed of spaces/dots, max 100 characters, empty → `entity-<8 hex>`). Header `aliases:` list only when non-empty. Body: `**Status:** …` (omitted when empty), `Your note: [[path|display]], …` (sources whose stem casefold equals the name or an alias, sorted by path in plain Python string order, P-3), `## Mentions`, then `- YYYY-MM-DD — text — [[file#anchor|display › anchor]]` lines; bare mentions show `mentioned`. Order: date, natural path sort, position; exact duplicates dropped; bare mentions dropped from a note that has a fact for the entity. Anchors: exact heading text, `Page N`, `HH:MM:SS`. Display of a file: name without a final `.md` (`session3`, `x.m4a`, `notes.txt`); unsafe display punctuation is cleaned. If literal target or heading syntax cannot be represented by a wikilink, use a relative Markdown link with a percent-encoded target/fragment, retaining exact characters in the destination.
 - **Generated links (D24, P-123).** `[[<vault path without .md>|<display>]]`, e.g. `[[Campaign/_Grimble|Grimble]]`.
 - **Folder summary (D7, D14, D99, S-9).** Every folder in `snapshot.folders`; path `<folder>/<foldername>.md` (root: `<root_name>.md`), D60 ladder. Title = folder name (root: root_name). Body: summary text (given, else saved, else empty), blank line, `## Contents`, blank line, one `- [[…]]` per source in the folder and per subfolder (link to its summary), sorted naturally by display then path. Manifest sources `(folder,)`.
-- **_aliases.md (D23, D30, D100, D101).** One per folder holding entity pages; title `Aliases`; body first line `<!-- You may edit this file to correct aliases. -->` (the helper's D58 warning stays above the title: open issue, generated.md has no warning override), then `- Name: alias, alias` rows sorted by name, rows without aliases skipped. An edited file is never rewritten or removed; aliases of entities in that folder that the user's rows don't list are reported as `PendingAlias`. Manifest sources `(folder,)`.
+- **_aliases.md (D23, D30, D100, D101).** One per folder holding entity pages. Its dedicated `<!-- You may edit this file to correct aliases. -->` comment appears immediately after the header, in place of (not alongside) the standard D58 warning. The title `Aliases` precedes sorted `- Name: alias, alias` rows; omit rows without aliases. An edited file is never rewritten or removed; aliases of entities in that folder that the user's rows don't list are reported as `PendingAlias`. Manifest sources `(folder,)`.
 - **Companions (D68, S-7).** Every `.md/.markdown/.txt` source gets `<note>.md` (kind companion, sources `(note,)`, `source_hash` of the note, title = note file name). Body: `## Entities`, blank line, one `- [[entity link]]` per entity extracted from that note (sorted by display name), or empty when none. Converter companions keep header model/source_hash and converted body and get the same `## Entities` section appended when they have entities.
-- **Allocation (D60, P-122).** Kind order aliases, folder_summary, entity, companion; identities keep their current path (saved entity path or manifest entry of the same kind and sources) when it is on the requested name's underscore ladder; otherwise an unclaimed manifest entry of the same kind on the ladder is adopted, else the first name not taken on disk (case/NFC-insensitive), in the manifest or by this plan. Same-kind entity entries of other identities are hidden from `write_generated` during each entity write so it never reuses them. If the write lands elsewhere (race), links in later files are adjusted.
+- **Allocation (D60, P-122).** Kind order aliases, folder_summary, entity, companion; identities keep their current path (saved entity path or manifest entry of the same kind and sources) when it is on the requested name's underscore ladder; otherwise an unclaimed manifest entry of the same kind on the ladder is adopted, else the first name not taken on disk (case/NFC-insensitive), in the manifest or by this plan. Only plan-owned entries are eligible for reuse, and names reserved by another identity or newly occupied by a non-file are skipped. Bind the plan to the original physical vault root and verify exact parent and file ownership before writing or removing anything. If the write lands elsewhere, adjust writer-authored links in later files; never rewrite matching text in a converter's body. Keep prior pages and saved state of all merge members after a failed publish.
 - **Stale (D15, D102).** Manifest entries not produced by the plan, except converter companions whose source exists, are removed with `remove_generated` after all writes, unless edited (then kept and reported).
 - **Edited files (phase 1).** Never overwritten or removed; `EditedFileError` at write time is reported in `kept_edited`, not raised. Other `ArchivistError`s per file go to `errors`; writing continues.
+
+## Phase 2: correction reconciliation (D58, S-3, S-8)
+
+Keep typed optional correction metadata on owned `ManifestEntry` records; v1 entries without it load unchanged. A record stores the trusted generated baseline (body or equivalent structured sections, with source fingerprints), exact last accepted file hash, persistent structural removals, explicit text replacements bound to their source fingerprint, and a sticky D101 user-managed alias flag. Strict unknown-field handling remains. Neither a header marker nor an edited basename alone grants ownership. Keep historical correction state attached to the logical writer identity during renames, and verify the exact old hash and new ownership before moving or publishing any state.
+
+Expose a read-only `archivist.writers.read_corrections(root, manifest)` result with per-file accepted edits, structural-repair candidates, unresolved problems, and `exclusions(file) -> tuple[ExcludedAssociation, ...]`. The engine obtains this once before converters or extraction, then supplies it to reconciliation/publish; extraction uses the citable input path (a converter companion for media), not an unrelated source's correction. Stable deleted Mention identities are translated to source-scoped exclusions with the original trusted fact/entity and quote where identifiable. Deleted/reassigned aliases must not return through extraction, merged pages or alias discovery. Apply rules to existing stored facts for unchanged sources as well as future extractions. Unrelated files and facts must not be suppressed. Parse only exact baseline keys and typed fields; do not infer intent from a broken delimiter or treat edit text as code or instructions.
+
+A benign user text replacement (including status, folder summary or transcription) stays verbatim while the relevant underlying source fingerprint is unchanged. When that source changes, regenerate the section and still apply stable removals. Required app-owned structure is rebuilt from trusted schema, retaining parseable user content, and every successful structural repair is returned in the sync report. Missing or broken baseline for an old edited record, ambiguous changes or races that cannot be safely classified leave the original untouched with an actionable issue; never guess lost intent or hide the block. Do not consider a correction processed before its file and manifest can be reconciled without losing it. Failed or partially published outputs must be retried on the next sync.
+
+The user-managed alias flag stays set after acknowledging the accepted edited hash so ordinary scans can become clean without allowing the app to rewrite, rename, or delete that file (D101). The accepted rows govern merge/unmerge on future syncs; new aliases appear only on entity pages and in pending status output. A fresh edit still becomes dirty. Legacy edited alias entries continue to be recognized from their initial hash mismatch. All values are untrusted; no YAML code execution, file/path escapes, or writes to user sources.
+
+Phase-1 callers that do not opt into reconciliation preserve edits without applying them. Tests cover an initial unedited write, manual edit, restart, regeneration with unchanged and changed inputs, classification/repair and preservation of last good output after write failure, with all writes below repo fixtures.

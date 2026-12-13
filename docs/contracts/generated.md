@@ -10,14 +10,20 @@ WARNING = "<!-- App-owned file. You may correct it; your corrections are kept, b
 
 def render_generated(*, kind: ManifestKind, title: str, body: str, model: str,
                      generated: datetime, source: str | None = None, source_hash: str | None = None,
-                     extra: Mapping[str, str | tuple[str, ...]] = {}) -> str
+                     extra: Mapping[str, str | tuple[str, ...]] = {},
+                     comment: str = WARNING) -> str
 
 def write_generated(root, manifest: Manifest, *, path: str, kind: ManifestKind, title: str, body: str,
                     model: str, sources: tuple[str, ...] = (), source_hash: str | None = None,
                     extra: Mapping[str, str | tuple[str, ...]] = {}, generated: datetime | None = None,
-                    overwrite_edited: bool = False) -> str      # returns the actual vault-relative path written
+                    overwrite_edited: bool = False, comment: str = WARNING,
+                    existing_parent: str | None = None,
+                    owned_entries: tuple[ManifestEntry, ...] | None = None,
+                    reserved_names: Collection[str] = (), root_identity: tuple[int, int] | None = None) -> str
 
-def remove_generated(root, manifest: Manifest, path: str) -> None
+def remove_generated(root, manifest: Manifest, path: str, *, existing_parent: str | None = None,
+                     expected_entry: ManifestEntry | None = None,
+                     root_identity: tuple[int, int] | None = None) -> None
 ```
 
 ## render_generated (P-34)
@@ -28,7 +34,7 @@ Returns the exact file text of common.md's layout:
 4. `model: <model>`
 5. each `extra` key in the given order: a string as `key: value`; a tuple as `key:` followed by one `  - item` line per item (`key: []` when empty)
 6. `generated: <UTC, YYYY-MM-DDTHH:MM:SSZ>` (a naive datetime is taken as UTC; an aware one is converted)
-7. `---`, then the WARNING line, a blank line, `# <title>`, a blank line, then `body`.
+7. `---`, then the supplied single-line HTML comment (`WARNING` by default), a blank line, `# <title>`, a blank line, then `body`. D100 aliases use the dedicated edit comment.
 The result ends with exactly one `\n` (trailing newlines of `body` are normalised; an empty body gives the title line as the last line). LF only.
 
 Scalar values are written plain when that is safe YAML, otherwise as a JSON-style double-quoted string (`json.dumps(value, ensure_ascii=False)`). A value must be quoted if it is empty, has leading or trailing whitespace, contains `: ` or ` #`, starts with any of `` -?:,[]{}#&*!|>'"%@` ``, contains a newline, or looks like a YAML bool/null/number (`true`, `no`, `null`, `~`, `1.5`, …, case-insensitive). The header must parse with a standard YAML parser to the same strings (P-35).
@@ -61,6 +67,10 @@ Deletes the file at `path` if it exists and removes the manifest entry. If `path
 - **remove_generated semantics (P-58).** It always drops the manifest entry for a valid manifest path. It deletes the file only if it's a regular file (not a symlink) with the exact name, under no symlinked or junction parent; a folder, a symlink, or a symlinked parent is left alone, without raising.
 - **Stale entries (P-59).** When a reused manifest name is now held by a user file (lookalike or race), the old manifest entry is dropped, so the user's file is treated as a source again.
 - **Legacy paths (P-60).** `remove_generated` accepts any path already in the manifest even if it breaks P-56 (traversal is still rejected), so old entries can be dropped. If hard links aren't supported, a new file is created with O_EXCL instead (never overwrites; not atomic).
+
+## Writer-owned publication
+
+Writers can supply a verified lexical `existing_parent` spelling for a real on-disk parent, even when the parent name itself is not portable. Only the generated basename must be portable in this mode. `owned_entries` limits reuse to planned ownership; `reserved_names` prevents another planned identity's basename from being taken in a fallback. With `root_identity`, reject a rebound root and use descriptor-anchored publication. Stale cleanup with `expected_entry` verifies matching manifest ownership and exact on-disk bytes before removing the file. Ordinary callers retain round-3 behavior if the optional guards are absent.
 
 ## Libraries
 Python stdlib, pydantic and the existing `archivist.scan`. No YAML library (a YAML parser may be used in tests only if one is already installed; otherwise test the quoting rules by string comparison).

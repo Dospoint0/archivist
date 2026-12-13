@@ -6,14 +6,16 @@ Fixtures live under tmp_path only; the fact store path is always under tmp_path.
 from __future__ import annotations
 
 import hashlib
+import os
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 import yaml
 
-from archivist import writers
-from archivist.errors import StateError
+from archivist import generated as gen, writers
+from archivist.errors import ArchivistError, StateError
 from archivist.facts import AliasRow, FactStore, SavedAliases, WriterState
 from archivist.generated import write_generated
 from archivist.scan import Manifest, scan
@@ -181,8 +183,10 @@ def test_companions_folder_summaries_and_aliases(tmp_path):
           "- [[Campaign/S1/S1|S1]]\n- [[Campaign/S2/S2|S2]]\n", v.body("Campaign/Campaign.md"))
     check("folder summary model", "sm", v.header("Campaign/Campaign.md")["model"])
     check("root summary (S-9)", "## Contents\n\n- [[Campaign/Campaign|Campaign]]\n", v.body("Notes.md"))
-    check("aliases file", "<!-- You may edit this file to correct aliases. -->\n\n- Grimble: the gnome\n",
-          v.body("Campaign/_aliases.md"))
+    aliases = v.read("Campaign/_aliases.md")
+    check("D100 comment replaces the warning and precedes the title",
+          "<!-- You may edit this file to correct aliases. -->\n\n# Aliases\n\n- Grimble: the gnome\n",
+          aliases.split("\n---\n", 1)[1])
     check("no aliases file where no entity page", False, (v.root / "Campaign/S1/_aliases.md").exists())
 
 
@@ -240,13 +244,13 @@ def test_bare_mention_and_location_anchors(tmp_path):
         fact("Ann", "n.md", "", date="2026-03-01"),
         fact("Ann", "n.md", "At page.", page=3, date="2026-01-01"),
         fact("Ann", "n.md", "At time.", timestamp="00:12:31", date="2026-02-01"),
-        fact("Ann", "n.md", "Odd.", heading="A | b [c]", date="2026-02-02"),
+        fact("Ann", "n.md", "Odd.", heading="A #^| b [c]", date="2026-02-02"),
     ])]
     v.sync(rs)
     check("anchors", "## Mentions\n\n"
           "- 2026-01-01 — At page. — [[n.md#Page 3|n › Page 3]]\n"
           "- 2026-02-01 — At time. — [[n.md#00:12:31|n › 00:12:31]]\n"
-          "- 2026-02-02 — Odd. — [[n.md#A b c|n › A b c]]\n", v.body("_Ann.md"))
+          "- 2026-02-02 — Odd. — [n › A b c](<n.md#A%20%23%5E%7C%20b%20%5Bc%5D>)\n", v.body("_Ann.md"))
     v2 = Vault(tmp_path / "two", {"n.md": "x"})
     v2.sync([result("n.md", [ent("Ann")], [fact("Ann", "n.md", "")])])
     check("bare mention", "## Mentions\n\n- 2026-01-01 — mentioned — [[n.md|n]]\n", v2.body("_Ann.md"))
@@ -376,8 +380,7 @@ def test_edited_aliases_file_is_authoritative(tmp_path):
         result("b.md", [ent("Bob")], [fact("Bob", "b.md", "B.")]),
     ]
     v.sync(rs)
-    check("aliases", "<!-- You may edit this file to correct aliases. -->\n\n- Grimble: Grim, the gnome\n",
-          v.body("_aliases.md"))
+    check("aliases", "- Grimble: Grim, the gnome\n", v.body("_aliases.md"))
     # User moves "the gnome" to Bob and deletes "Grim".
     text = v.read("_aliases.md").replace("- Grimble: Grim, the gnome", "- Grimble:\n- Bob: the gnome")
     (v.root / "_aliases.md").write_text(text, encoding="utf-8")
@@ -507,3 +510,405 @@ def test_your_note_links_sorted_by_plain_path_order(tmp_path):
     check("D98 matches in P-3 order",
           "Your note: [[Grimble.txt|Grimble.txt]], [[Notes/Grim.md|Grim]], [[grimble.md|grimble]]",
           line)
+
+
+# ---------------------------------------------------------------- Phase-1 review regressions
+
+
+def test_companion_and_summary_use_physical_nfd_parent(tmp_path):
+    logical = "Café"
+    physical = unicodedata.normalize("NFD", logical)
+    v = Vault(tmp_path, {f"{physical}/n.md": "source"})
+    if physical not in {f.name for f in v.root.iterdir()}:
+        pytest.skip("filesystem does not preserve NFD spelling")
+    r = result(f"{logical}/n.md", [ent("Ann")], [fact("Ann", f"{logical}/n.md", "F.")])
+
+    report = v.sync([r])
+    check("NFD writes", (), report.errors)
+    check("no NFC sibling", {physical}, {p.name for p in v.root.iterdir() if p.name != ".archivist" and p.is_dir()})
+    check("physical companions and pages",
+          {"n.md", "n.md.md", "Café.md", "_Ann.md", "_aliases.md"},
+          {unicodedata.normalize("NFC", p.name) for p in (v.root / physical).iterdir()})
+    check("NFC manifest path", (f"{logical}/n.md",),
+          Manifest.load(v.root).get(f"{logical}/n.md.md").sources)
+    check("physical citation", f"[[{physical}/n.md|n]]" in v.body(f"{physical}/_Ann.md"), True)
+    check("physical parent link", f"- [[{physical}/Café|Café]]" in v.body("Notes.md"), True)
+
+    (v.root / physical / "n.md").unlink()
+    report = v.sync()
+    check("stale NFD files removed", {f"{logical}/n.md.md", f"{logical}/_Ann.md", f"{logical}/_aliases.md"},
+          set(report.removed))
+    check("remaining file in the original parent", ["Café.md"],
+          [unicodedata.normalize("NFC", p.name) for p in (v.root / physical).iterdir()])
+
+
+def test_exact_names_win_over_unicode_lookalikes(tmp_path):
+    logical = "Café"
+    physical = unicodedata.normalize("NFD", logical)
+    v = Vault(tmp_path, {f"{logical}/exact.md": "source", f"{physical}/other.md": "lookalike"})
+    if not {logical, physical} <= {p.name for p in v.root.iterdir()}:
+        pytest.skip("filesystem does not support separate Unicode spellings")
+    v.sync([result(f"{logical}/exact.md", [ent(logical)], [fact(logical, f"{logical}/exact.md", "First.")])])
+    lookalike = f"{logical}/_{physical}.md"
+    make(v.root, {lookalike: "user file"})
+    m = Manifest.load(v.root)
+    snap = writers.snapshot(v.root, m)
+    check("exact folder takes precedence", (f"{logical}/exact.md",), snap.sources)
+    check("exact generated file takes precedence", ((), ()), (snap.edited, snap.missing))
+    report = v.sync([result(f"{logical}/exact.md", [ent(logical)], [fact(logical, f"{logical}/exact.md", "Second.")])])
+    check("no edit on the generated page", (), report.kept_edited)
+    assert "Second." in v.body(f"{logical}/_{logical}.md")
+    check("lookalikes untouched", ("user file", "lookalike"), (v.read(lookalike), v.read(f"{physical}/other.md")))
+
+
+def test_root_summary_uses_resolved_vault_name(tmp_path):
+    v = Vault(tmp_path)
+    alias = tmp_path / "Alias"
+    alias.symlink_to(v.root, target_is_directory=True)
+    m = Manifest.load(v.root)
+    snap = writers.snapshot(alias, m)
+    check("actual root name", "Notes", snap.root_name)
+    report = writers.write(alias, m, writers.plan(snap, (), model="m"), now=NOW)
+    check("root output name", ("Notes.md",), report.written)
+
+
+def test_parent_replaced_with_symlink_after_planning_is_not_followed(tmp_path):
+    v = Vault(tmp_path, {"A/n.md": "source"})
+    outside = tmp_path / "sibling-fixture"
+    outside.mkdir()
+    make(outside, {"n.md": "different source"})
+    static = v.root / "static"
+    static.symlink_to(outside, target_is_directory=True)
+    (v.root / "linked.md").symlink_to(outside / "n.md")
+    m = Manifest.load(v.root)
+    snap = writers.snapshot(v.root, m)
+    check("ignored initial symlinks", ("A/n.md",), snap.sources)
+    plan = writers.plan(snap, (), model="m")
+    (v.root / "A").rename(tmp_path / "moved-fixture")
+    (v.root / "A").symlink_to(outside, target_is_directory=True)
+    original = snapshot_files(outside)
+
+    report = writers.write(v.root, m, plan, now=NOW)
+    check("no writes in replaced parent", ("Notes.md",), report.written)
+    check("report both refused writes", {"A/A.md", "A/n.md.md"}, {error.path for error in report.errors})
+    check("sibling fixture untouched", original, snapshot_files(outside))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fixture contains Windows-illegal names")
+def test_nonportable_names_get_outputs_and_literal_links(tmp_path):
+    note = "Q?/A#^|[B].md"
+    name = "A#^|[B]"
+    v = Vault(tmp_path, {note: "source"})
+    r = result(note, [ent(name)], [fact(name, note, "F.", heading="The Hall")])
+    report = v.sync([r])
+    check("writes", (), report.errors)
+    check("portable output basenames in the original parent",
+          {"Q?/Q-.md", "Q?/A----B-.md.md", "Q?/_A----B-.md", "Q?/_aliases.md", "Notes.md"},
+          set(report.written))
+    check("original source unchanged", "source", v.read(note))
+    check("root link encodes exact folder", "## Contents\n\n- [Q?](<Q%3F/Q-.md>)\n", v.body("Notes.md"))
+    body = v.body("Q?/_A----B-.md")
+    assert "Your note: [A#^ B](<A%23%5E%7C%5BB%5D.md>)" in body
+    assert "[A#^ B › The Hall](<A%23%5E%7C%5BB%5D.md#The%20Hall>)" in body
+    assert "[A#^ B](<A%23%5E%7C%5BB%5D.md>)" in v.body("Q?/Q-.md")
+    check("actual generated page link", "## Entities\n\n- [A#^ B](<_A----B-.md>)\n", v.body("Q?/A----B-.md.md"))
+    check("manifest companion maps to original source", (note,),
+          Manifest.load(v.root).get("Q?/A----B-.md.md").sources)
+    after = snapshot_files(v.root)
+    check("idempotent", (), v.sync().errors)
+    check("nothing changes on rerun", after, snapshot_files(v.root))
+
+
+@pytest.mark.parametrize("existing_second", [False, True])
+@pytest.mark.parametrize("folder", ["Ordinary", "Q#"])
+def test_racing_entity_fallback_does_not_take_another_planned_page(tmp_path, existing_second, folder):
+    first_note = f"{folder}/a.md"
+    second_note = f"{folder}/b.md"
+    first_path = f"{folder}/_AC-DC.md"
+    second_path = f"{folder}/__AC-DC.md"
+    fallback = f"{folder}/___AC-DC.md"
+    v = Vault(tmp_path, {first_note: "a", second_note: "b"})
+    first = result(first_note, [ent("AC*DC")], [fact("AC*DC", first_note, "First entity.")])
+    second = result(second_note, [ent("AC:DC")], [fact("AC:DC", second_note, "Second entity.")])
+    state = WriterState()
+    if existing_second:
+        make(v.root, {first_path: "initial collision"})
+        state = v.sync([second]).state
+        (v.root / first_path).unlink()
+    m = Manifest.load(v.root)
+    plan = writers.plan(writers.snapshot(v.root, m), [first, second], model="m", state=state)
+    check("planned names", [first_path, second_path], [f.requested_path for f in plan.files if f.kind == "entity"])
+
+    make(v.root, {first_path: "user won the race"})
+    if existing_second:
+        (v.root / second_path).unlink()
+    report = writers.write(v.root, m, plan, now=NOW)
+    check("race writes", (), report.errors)
+    check("user path untouched", "user won the race", v.read(first_path))
+    check("published paths", {fallback, second_path}, {e.path for e in report.state.entities})
+    assert "First entity." in v.body(fallback)
+    assert "Second entity." in v.body(second_path)
+    if folder == "Ordinary":
+        links = ("[[Ordinary/___AC-DC|AC*DC]]", "[[Ordinary/__AC-DC|AC:DC]]")
+    else:
+        links = (r"[AC\*DC](<___AC-DC.md>)", "[AC:DC](<__AC-DC.md>)")
+    check("links after race", tuple(f"## Entities\n\n- {link}\n" for link in links),
+          (v.body(first_note + ".md"), v.body(second_note + ".md")))
+
+
+def test_display_spelling_uses_earliest_mention_not_extraction_order(tmp_path):
+    v = Vault(tmp_path, {"a.md": "a", "b.md": "b"})
+    results = [
+        result("a.md", [ent("Celeste")], [fact("Celeste", "a.md", "Later.", date="2026-01-03")]),
+        result("b.md", [ent("cElEsTe")], [
+            fact("CELESTE", "b.md", date="2026-01-01"),
+            fact("Celeste", "b.md", "A fact.", date="2026-01-02"),
+        ]),
+    ]
+    report = v.sync(results)
+    check("earliest mention survives as display even when omitted from Mentions", ("CELESTE", "_CELESTE.md"),
+          (report.state.entities[0].name, report.state.entities[0].path))
+    assert "# CELESTE\n" in v.read("_CELESTE.md")
+
+
+def test_failed_entity_relocation_preserves_page_state_and_source_attribution(tmp_path, monkeypatch):
+    note = "Q#/a.md"
+    audio = "B/talk.m4a"
+    converted = audio + ".md"
+    old_path = "Q#/_Ann.md"
+    v = Vault(tmp_path, {note: "note", audio: "audio fixture"})
+    original = result(note, [ent("Ann")], [fact("Ann", note, "In the note.")])
+    previous = v.sync([original], statuses={"entity:ann": "Prior status."}).state.entities[0]
+    old_page = v.read(old_path)
+    manifest = Manifest.load(v.root)
+    write_generated(v.root, manifest, path=converted, kind="companion", title="talk.m4a",
+                    model="test", body="Transcript", sources=(audio,), source_hash="sha256:" + "a" * 64)
+    manifest.save()
+    addition = result(converted, [ent("Ann")], [fact("Ann", converted, "In audio.")])
+    publish = writers.write_generated
+
+    def fail_relocation(*args, **kwargs):
+        if kwargs["path"] == "_Ann.md":
+            raise OSError("fixture refused new entity page")
+        return publish(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(writers, "write_generated", fail_relocation)
+        report = v.sync([addition], statuses={"entity:ann": "New status."})
+
+    check("failed move reports both original sources", (
+        writers.WriteProblem(path="_Ann.md", message="fixture refused new entity page", sources=(audio, note)),
+    ), report.errors)
+    check("previous state retained", (previous,), report.state.entities)
+    check("fact store keeps previous state", (previous,), FactStore.load(v.store_path).writer_state.entities)
+    check("old page untouched", old_page, v.read(old_path))
+    assert old_path not in report.removed
+    assert not (v.root / "_Ann.md").exists()
+    assert "- [Ann](<_Ann.md>)" in v.body(note + ".md")
+    assert "- [Ann](<../Q%23/_Ann.md>)" in v.body(converted)
+
+    retry = v.sync(statuses={"entity:ann": "New status."})
+    check("retry succeeds", (), retry.errors)
+    check("retry publishes replacement", "_Ann.md", retry.state.entities[0].path)
+    assert old_path in retry.removed
+    assert "- [[_Ann|Ann]]" in v.body(converted)
+    check("converter section rewritten without duplication", 1, v.body(converted).count("## Entities"))
+
+
+@pytest.mark.parametrize("change", ["retarget_symlink", "replace_same_path"])
+def test_writer_plan_rejects_root_rebinding(tmp_path, change):
+    v = Vault(tmp_path, {"n.md": "initial"})
+    other = tmp_path / "sibling-fixture"
+    other.mkdir()
+    make(other, {"n.md": "other"})
+    supplied = v.root
+    if change == "retarget_symlink":
+        supplied = tmp_path / "Alias"
+        supplied.symlink_to(v.root, target_is_directory=True)
+    m = Manifest.load(supplied)
+    plan = writers.plan(writers.snapshot(supplied, m), (), model="m")
+
+    if change == "retarget_symlink":
+        supplied.unlink()
+        supplied.symlink_to(other, target_is_directory=True)
+    else:
+        supplied.rename(tmp_path / "displaced-fixture")
+        other.rename(supplied)
+        other = supplied
+    with pytest.raises(ArchivistError, match="root changed"):
+        writers.write(supplied, m, plan, now=NOW)
+    check("no writes through the stale root binding", {"n.md": b"other"}, snapshot_files(other))
+    check("manifest not changed", (), m.entries())
+
+
+@pytest.mark.parametrize("occupant", ["symlink", "directory"])
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_occupied_owned_basename_gets_safe_fallback(tmp_path, occupant, after_plan):
+    v = Vault(tmp_path, {"n.md": "original"})
+    v.sync()
+    path = v.root / "n.md.md"
+    outside = tmp_path / "sibling-file"
+    outside.write_text("untouched", encoding="utf-8")
+    m = Manifest.load(v.root)
+
+    def occupy():
+        path.unlink()
+        if occupant == "symlink":
+            path.symlink_to(outside)
+        else:
+            path.mkdir()
+
+    if not after_plan:
+        occupy()
+    plan = writers.plan(writers.snapshot(v.root, m), (), model="m")
+    if after_plan:
+        occupy()
+    report = writers.write(v.root, m, plan, now=NOW)
+    check("occupied path is not an edited output", ((), ()), (report.errors, report.kept_edited))
+    assert "_n.md.md" in report.written and m.get("n.md.md") is None
+    assert path.is_symlink() if occupant == "symlink" else path.is_dir()
+    check("link destination untouched", "untouched", outside.read_text(encoding="utf-8"))
+
+
+def test_stale_owned_file_replaced_during_hash_is_not_unlinked(tmp_path, monkeypatch):
+    v = Vault(tmp_path, {"n.md": "original"})
+    v.sync()
+    (v.root / "n.md").unlink()
+    old = v.root / "n.md.md"
+    replacement = v.root / "replacement.fixture"
+    replacement.write_text("user bytes", encoding="utf-8")
+    m = Manifest.load(v.root)
+    plan = writers.plan(writers.snapshot(v.root, m), (), model="m")
+    digest = gen.hashlib.file_digest
+
+    def replace_during_hash(file, *args, **kwargs):
+        hashed = digest(file, *args, **kwargs)
+        replacement.replace(old)
+        return hashed
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gen.hashlib, "file_digest", replace_during_hash)
+        report = writers.write(v.root, m, plan, now=NOW)
+    check("replacement kept", "user bytes", v.read("n.md.md"))
+    check("replacement not reported removed", ((), ("n.md.md",)), (report.removed, report.kept_edited))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires directory-fd stale cleanup")
+def test_stale_name_absent_at_probe_does_not_unlink_new_file(tmp_path, monkeypatch):
+    v = Vault(tmp_path, {"n.md": "original"})
+    v.sync()
+    (v.root / "n.md").unlink()
+    (v.root / "n.md.md").unlink()
+    m = Manifest.load(v.root)
+    plan = writers.plan(writers.snapshot(v.root, m), (), model="m")
+    listdir = gen.os.listdir
+    raced = False
+
+    def appear_after_probe(parent):
+        nonlocal raced
+        names = listdir(parent)
+        if isinstance(parent, int) and not raced:
+            raced = True
+            (v.root / "n.md.md").write_text("new user file", encoding="utf-8")
+        return names
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gen.os, "listdir", appear_after_probe)
+        report = writers.write(v.root, m, plan, now=NOW)
+    assert raced
+    check("only stale manifest row removed", (("n.md.md",), None), (report.removed, m.get("n.md.md")))
+    check("new file untouched", "new user file", v.read("n.md.md"))
+
+
+def test_failed_merge_protects_all_prior_pages_and_converter_bullets(tmp_path, monkeypatch):
+    v = Vault(tmp_path, {"A/n.md": "a", "B/talk.m4a": "audio"})
+    m = Manifest.load(v.root)
+    audio = "B/talk.m4a"
+    converted = audio + ".md"
+    converter_body = "## Transcript\n\n- [[_Ann|Ann]]\n\nA literal outline bullet, not a writer link."
+    write_generated(v.root, m, path=converted, kind="companion", title="talk.m4a",
+                    body=converter_body, model="test", sources=(audio,), source_hash="sha256:" + "a" * 64)
+    m.save()
+    initial = v.sync([
+        result("A/n.md", [ent("Ann")], [fact("Ann", "A/n.md", "A mention.")]),
+        result(converted, [ent("Bex")], [fact("Bex", converted, "B mention.")]),
+    ], statuses={"entity:ann": "Ann's state.", "entity:bex": "Bex's state."})
+    prior_pages = {s.path: v.read(s.path) for s in initial.state.entities}
+    merged = result("A/n.md", [ent("Ann", "Bex")], [fact("Ann", "A/n.md", "A mention.")])
+    write = writers.write_generated
+
+    def refuse_merged_page(*args, **kwargs):
+        if kwargs["path"] == "_Ann.md":
+            raise OSError("fixture refused merged page")
+        return write(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(writers, "write_generated", refuse_merged_page)
+        failed = v.sync([merged])
+    check("complete prior entity state restored", initial.state.entities, failed.state.entities)
+    check("both pages preserved", prior_pages, {path: v.read(path) for path in prior_pages})
+    check("all contributing sources surfaced", ("A/n.md", audio), failed.errors[0].sources)
+    check("converter's identical bullet untouched", converter_body + "\n", v.body(converted))
+    assert not set(prior_pages).intersection(failed.removed)
+    assert not (v.root / "_Ann.md").exists()
+    retry = v.sync()
+    check("retry merges successfully", ((), ("_Ann.md",)), (retry.errors, tuple(s.path for s in retry.state.entities)))
+    assert set(prior_pages) <= set(retry.removed)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="literal backslash is a POSIX name component")
+def test_literal_posix_backslash_parent_and_note_get_outputs(tmp_path):
+    folder = r"Case\Folder"
+    note = folder + r"/n\m.md"
+    v = Vault(tmp_path, {note: "original"})
+    report = v.sync([result(note, [ent("Ann")], [fact("Ann", note, "A fact.")])])
+    check("no write failures", (), report.errors)
+    expected = {f"{folder}/Case-Folder.md", f"{folder}/n-m.md.md", f"{folder}/_aliases.md",
+                f"{folder}/_Ann.md", "Notes.md"}
+    check("literal parent spelling", expected, set(report.written))
+    assert r"[Case\\Folder](<Case%5CFolder/Case-Folder.md>)" in v.body("Notes.md")
+    assert r"[n\\m](<n%5Cm.md>)" in v.body(f"{folder}/_Ann.md")
+    check("manifest sources", (note,), Manifest.load(v.root).get(f"{folder}/n-m.md.md").sources)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture assumes a 255-byte POSIX name limit")
+def test_multibyte_names_stay_within_portable_generated_basename_budget(tmp_path):
+    folder = "🐍" * 63
+    note = f"{folder}/{folder}.md"
+    name = "🐍" * 100
+    v = Vault(tmp_path, {note: "source"})
+    report = v.sync([result(note, [ent(name)], [fact(name, note, "A fact.")])])
+    check("long names publish", (), report.errors)
+    check("all outputs written", 5, len(report.written))
+    for path in report.written:
+        basename = path.rsplit("/", 1)[-1]
+        assert len(basename.encode("utf-8")) <= 240
+        assert basename.endswith(".md") and (v.root / path).is_file()
+    check("bounded output names stable", report.written, v.sync().written)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires directory-fd stale cleanup")
+def test_stale_cleanup_does_not_follow_parent_rebound_during_hash(tmp_path, monkeypatch):
+    v = Vault(tmp_path, {"A/n.md": "source"})
+    v.sync()
+    (v.root / "A/n.md").unlink()
+    outside = tmp_path / "sibling-fixture"
+    outside.mkdir()
+    make(outside, {"n.md.md": "untouched"})
+    parked = tmp_path / "moved-fixture"
+    m = Manifest.load(v.root)
+    plan = writers.plan(writers.snapshot(v.root, m), (), model="m")
+    digest = gen.hashlib.file_digest
+
+    def rebind_during_hash(file, *args, **kwargs):
+        hashed = digest(file, *args, **kwargs)
+        (v.root / "A").rename(parked)
+        (v.root / "A").symlink_to(outside, target_is_directory=True)
+        return hashed
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gen.hashlib, "file_digest", rebind_during_hash)
+        report = writers.write(v.root, m, plan, now=NOW)
+    check("fixture behind replacement untouched", {"n.md.md": b"untouched"}, snapshot_files(outside))
+    assert (parked / "n.md.md").is_file()
+    check("owned stale path not removed", ((), ("A/n.md.md",)), (report.removed, report.kept_edited))

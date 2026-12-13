@@ -15,11 +15,13 @@ from __future__ import annotations
 import hashlib
 import os
 import pathlib
+import posixpath
 import re
 import stat
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 import yaml
 from pydantic import BaseModel, ConfigDict
@@ -33,7 +35,14 @@ from archivist.facts import (
     SavedFolder,
     WriterState,
 )
-from archivist.generated import WARNING, remove_generated, render_generated, write_generated
+from archivist.generated import (
+    WARNING,
+    _bad_component,
+    _check_bound_root,
+    remove_generated,
+    render_generated,
+    write_generated,
+)
 from archivist.scan import Manifest, ManifestEntry, ManifestKind, hash_file
 from archivist.types import ExtractionResult, Fact, Location
 
@@ -74,8 +83,13 @@ _SOURCE_EXTENSIONS = frozenset(
 _TEXT_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})  # S-7
 _HEADER_KEYS = frozenset({"archivist", "source", "source_hash", "model", "generated"})
 _D103_ILLEGAL = frozenset('\\/:*?"<>|#^[]')
+_WIKILINK_UNSAFE = (_D103_ILLEGAL - {"/"}) | {"%"}
+_WIKI_HEADING_UNSAFE = frozenset("#^|[]\\%")
 _MAX_NAME = 100
-_ENTITY_LINE = re.compile(r"- \[\[[^\[\]|]+\|[^\[\]]*\]\]")
+_MAX_BASENAME_BYTES = 240  # leave room in a 255-byte component for D60 underscores
+_ENTITY_LINE = re.compile(
+    r"- (?:\[\[[^\[\]|]+\|[^\[\]]*\]\]|\[[^\[\]]*\]\(<[^<>]+>\))"
+)
 _ALIAS_ROW = re.compile(r"-[ \t]+(?P<name>[^:]*?)[ \t]*:(?P<aliases>.*)")
 _MARKER = re.compile(r"archivist[ \t]*:")
 
@@ -121,6 +135,9 @@ class VaultSnapshot(BaseModel):
     missing: tuple[str, ...] = ()
     companions: tuple[CompanionInfo, ...] = ()
     user_aliases: tuple[AliasesFile, ...] = ()
+    # Only paths whose on-disk spelling differs from the logical NFC path.
+    physical_paths: tuple[tuple[str, str], ...] = ()
+    root_binding: tuple[str, int, int] | None = None  # absolute physical root, device, inode
 
 
 class FolderSummary(BaseModel):
@@ -161,6 +178,9 @@ class RenderedFile(BaseModel):
     source_hash: str | None = None
     extra: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
     links: tuple[str, ...] = ()
+    contributors: tuple[str, ...] = ()  # original sources for entity write errors
+    previous_entities: tuple[SavedEntity, ...] = ()  # includes saves absorbed by a merge
+    link_section_at: int = 0  # only this suffix contains writer-authored link bullets
 
 
 class PendingAlias(BaseModel):
@@ -182,6 +202,9 @@ class WriterPlan(BaseModel):
     kept_edited: tuple[str, ...] = ()
     state: WriterState = WriterState()
     previous: WriterState = WriterState()
+    manifest: tuple[ManifestEntry, ...] = ()  # ownership at plan time
+    physical_paths: tuple[tuple[str, str], ...] = ()
+    root_binding: tuple[str, int, int] | None = None  # absolute physical root, device, inode
 
 
 class WriteProblem(BaseModel):
@@ -189,6 +212,7 @@ class WriteProblem(BaseModel):
 
     path: str
     message: str
+    sources: tuple[str, ...] = ()
 
 
 class WriteReport(BaseModel):
@@ -282,14 +306,48 @@ def _page_target(path: str) -> str:
     return path[:-3] if path.endswith(".md") else path
 
 
-def _page_link(path: str, display: str) -> str:
-    return f"[[{_page_target(path)}|{_clean_display(display)}]]"
+def _markdown_target(path: str, origin: str) -> str:
+    return quote(posixpath.relpath("/" + path, "/" + _parent(origin)))
+
+
+def _needs_markdown(path: str) -> bool:
+    return any(
+        ch in _WIKILINK_UNSAFE
+        or unicodedata.category(ch) in ("Cc", "Zl", "Zp")
+        for ch in path
+    )
+
+
+def _link(
+    path: str, display: str, origin: str, *, page: bool = False, anchor: str | None = None,
+    exact_heading: bool = False,
+) -> str:
+    label = _clean_display(display)
+    if _needs_markdown(path) or exact_heading:
+        # Wikilink metacharacters are literal file-name bytes, not jump syntax.
+        target = _markdown_target(path, origin)
+        if anchor is not None:
+            target += "#" + quote(anchor, safe="")
+        label = re.sub(r"([\\`*_])", r"\\\1", label)
+        return f"[{label}](<{target}>)"
+    target = _page_target(path) if page else path
+    if anchor is not None:
+        target += "#" + anchor
+    return f"[[{target}|{label}]]"
+
+
+def _physical_file(path: str, paths: Mapping[str, str]) -> str:
+    return paths.get(path, _join(paths.get(_parent(path), _parent(path)), _basename(path)))
+
+
+def _physical_generated(path: str, paths: Mapping[str, str]) -> str:
+    folder = _parent(path)
+    return _join(paths.get(folder, folder), _basename(path))
 
 
 def _anchor(location: Location) -> str | None:
     if location.heading is not None:
-        anchor = _clean_anchor(location.heading)
-        return anchor or None
+        return location.heading if location.heading.strip() else None
     if location.page is not None:
         return f"Page {location.page}"  # D78
     if location.timestamp is not None:
@@ -297,13 +355,42 @@ def _anchor(location: Location) -> str | None:
     return None
 
 
-def _source_link(file: str, location: Location) -> str:
+def _source_link(file: str, location: Location, origin: str) -> str:
     """`[[session3.md#Tavern|session3 › Tavern]]` (D97, D69)."""
     display = _file_display(file)
     anchor = _anchor(location)
-    if anchor is None:
-        return f"[[{file}|{display}]]"
-    return f"[[{file}#{anchor}|{display} › {anchor}]]"
+    exact_heading = False
+    if anchor is not None:
+        label = anchor
+        if location.heading is not None:
+            label = _clean_anchor(anchor) or anchor
+            exact_heading = _one_line(anchor) != anchor or any(ch in _WIKI_HEADING_UNSAFE for ch in anchor)
+        display += " › " + label
+    return _link(file, display, origin, anchor=anchor, exact_heading=exact_heading)
+
+
+def _bounded_basename(name: str, *, max_stem_chars: int | None = None) -> str:
+    raw = name.encode("utf-8")
+    if len(raw) <= _MAX_BASENAME_BYTES:
+        return name
+    tail = "-" + hashlib.sha256(raw).hexdigest()[:8] + ".md"
+    prefix = raw[:_MAX_BASENAME_BYTES - len(tail)].decode("utf-8", errors="ignore")
+    if max_stem_chars is not None:
+        prefix = prefix[:max_stem_chars - len(tail.removesuffix(".md"))]
+    return prefix + tail
+
+
+def _generated_name(name: str) -> str:
+    """Portable generated basename (S-35); the existing parent is left alone."""
+    name = "".join(
+        "-" if ch in _D103_ILLEGAL or unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch
+        for ch in _nfc(name)
+    )
+    return _bounded_basename("_" + name if _bad_component(name) else name)
+
+
+def _single_line_title(name: str) -> str:
+    return re.sub(r"[\r\n\x85\u2028\u2029]", " ", name)
 
 
 def entity_file_name(name: str) -> str:
@@ -318,7 +405,7 @@ def entity_file_name(name: str) -> str:
     text = text.strip(" .")[:_MAX_NAME].strip(" .")
     if not text:
         text = "entity-" + hashlib.sha256(_key(name).encode("utf-8")).hexdigest()[:8]
-    return f"_{text}.md"
+    return _bounded_basename(f"_{text}.md", max_stem_chars=1 + _MAX_NAME)
 
 
 def _ladder_index(name: str, requested: str) -> int | None:
@@ -402,7 +489,8 @@ def _strip_entities(body: str) -> str:
     lines = body.split("\n")
     for i in range(len(lines) - 1, -1, -1):
         if lines[i] == ENTITIES_HEADING:
-            if all(line == "" or _ENTITY_LINE.fullmatch(line) for line in lines[i + 1 :]):
+            bullets = [line for line in lines[i + 1 :] if line]
+            if bullets and all(_ENTITY_LINE.fullmatch(line) for line in bullets):
                 return "\n".join(lines[:i]).rstrip("\n")
             return body
     return body
@@ -477,47 +565,59 @@ def snapshot(
     root_path = pathlib.Path(os.fsdecode(os.fspath(root)))
     if not root_path.is_dir():
         raise ArchivistError(f"notes folder does not exist or is not a folder: {root_path}")
-    root_path = root_path.absolute()
-    if root_path.resolve() != manifest.root.resolve():
+    root_path = root_path.resolve(strict=True)
+    if root_path != manifest.root.resolve(strict=True):
         raise ArchivistError(f"manifest belongs to {manifest.root}, not to {root_path}")
+    st = root_path.stat(follow_symlinks=False)
+    identity = (st.st_dev, st.st_ino)
+    _check_bound_root(root_path, identity)
 
     entries = manifest.entries()
     generated_paths = {e.path for e in entries}
     folders = [""]
-    taken: list[str] = []
-    files: list[tuple[str, str]] = []
-    listing: dict[str, set[str]] = {}
-    stack: list[tuple[str, str]] = [("", str(root_path))]
+    taken: set[str] = set()
+    files: list[tuple[str, str, str]] = []
+    parent_paths: dict[str, str | None] = {"": ""}
+    physical_paths: dict[str, str] = {}
+    listings: dict[pathlib.Path, set[str]] = {}
+    stack = [("", "")]
     while stack:
-        rel, absolute = stack.pop()
+        rel, physical = stack.pop()
         try:
-            with os.scandir(absolute) as it:
+            with os.scandir(root_path / physical) as it:
                 found = list(it)
         except OSError:
             continue
-        listing[rel] = {e.name for e in found}
+        names = listings[root_path / physical] = {entry.name for entry in found}
+        chosen = _nfc_names(names)
         for entry in found:
             name = _nfc(entry.name)
             path = _join(rel, name)
-            taken.append(path)
-            if _is_link(entry):
+            taken.add(path)
+            if chosen[name] != entry.name or _is_link(entry):
                 continue
+            raw = _join(physical, entry.name)
             hidden = name.startswith(".")
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    parent_paths[path] = raw
                     if name != ".archivist" and (include_hidden or not hidden):
                         folders.append(path)
-                        stack.append((path, entry.path))
+                        stack.append((path, raw))
+                    if raw != path:
+                        physical_paths[path] = raw
                 elif entry.is_file(follow_symlinks=False) and (include_hidden or not hidden):
-                    files.append((path, entry.path))
+                    files.append((path, raw, entry.path))
             except OSError:
                 continue
 
     sources: list[str] = []
     text_hashes: list[tuple[str, str]] = []
-    for path, absolute in files:
+    for path, raw, absolute in files:
         ext = _ext(path)
-        if ext not in _SOURCE_EXTENSIONS or path in generated_paths:
+        if ext not in _SOURCE_EXTENSIONS or (
+            path in generated_paths and _basename(raw) == _basename(path)
+        ):
             continue
         if ext == ".md" and _has_marker(absolute):
             continue
@@ -527,6 +627,8 @@ def snapshot(
             except OSError:
                 continue
         sources.append(path)
+        if raw != path:
+            physical_paths[path] = raw
     source_set = set(sources)
 
     edited: list[str] = []
@@ -534,12 +636,14 @@ def snapshot(
     companions: list[CompanionInfo] = []
     user_aliases: list[AliasesFile] = []
     for entry in entries:
-        file = _on_disk(root_path, entry.path, listing)
-        if file is None:
+        folder = _parent(entry.path)
+        physical = _snapshot_parent(root_path, folder, parent_paths)
+        if physical is not None and physical != folder:
+            physical_paths[folder] = physical
+        file = _on_disk(root_path, entry.path, physical, listings)
+        if file is None or file == "other":
+            # A non-file is an occupied name, not a user edit of generated bytes.
             missing.append(entry.path)
-            continue
-        if file == "other":
-            edited.append(entry.path)
             continue
         try:
             current = hash_file(file)
@@ -565,47 +669,88 @@ def snapshot(
             if info is not None:
                 companions.append(info)
 
+    _check_bound_root(root_path, identity)
     return VaultSnapshot(
         root_name=root_path.name,
         sources=tuple(sorted(sources)),
         text_hashes=tuple(sorted(text_hashes)),
         folders=tuple(sorted(folders)),
-        taken=tuple(sorted(set(taken))),
+        taken=tuple(sorted(taken)),
         manifest=entries,
         edited=tuple(sorted(edited)),
         missing=tuple(sorted(missing)),
         companions=tuple(sorted(companions, key=lambda c: c.path)),
         user_aliases=tuple(sorted(user_aliases, key=lambda a: a.path)),
+        physical_paths=tuple(sorted(physical_paths.items())),
+        root_binding=(str(root_path), *identity),
     )
 
 
+def _nfc_names(names: Iterable[str]) -> dict[str, str | None]:
+    """Prefer the exact NFC spelling; a non-exact match must be unique."""
+    chosen: dict[str, str | None] = {}
+    for name in names:
+        key = _nfc(name)
+        if name == key or key not in chosen:
+            chosen[key] = name
+        elif chosen[key] != key:
+            chosen[key] = None
+    return chosen
+
+
+def _snapshot_parent(
+    root: pathlib.Path, folder: str, cache: dict[str, str | None],
+) -> str | None:
+    """Resolve a manifest parent that was outside the visible snapshot walk."""
+    if folder not in cache:
+        parent = _snapshot_parent(root, _parent(folder), cache)
+        candidate = None
+        if parent is not None:
+            try:
+                names = _nfc_names(os.listdir(root / parent))
+            except OSError:
+                names = {}
+            name = names.get(_basename(folder))
+            if name is not None:
+                raw = _join(parent, name)
+                path = root / raw
+                if not path.is_symlink() and not path.is_junction() and path.is_dir():
+                    candidate = raw
+        cache[folder] = candidate
+    return cache[folder]
+
+
 def _on_disk(
-    root_path: pathlib.Path, path: str, listing: dict[str, set[str]]
+    root: pathlib.Path, path: str, physical_parent: str | None,
+    listings: dict[pathlib.Path, set[str]] | None = None,
 ) -> pathlib.Path | str | None:
-    """The regular file at exactly `path` (no symlinked parents), "other", or None."""
-    parts = path.split("/")
-    current = root_path
-    for part in parts[:-1]:
+    """Read only the exact owned basename, never through a symlinked parent."""
+    if physical_parent is None:
+        return None
+    current = root
+    for part in physical_parent.split("/") if physical_parent else ():
+        if part in ("", ".", "..") or pathlib.PurePath(part).name != part:
+            return None
         current = current / part
         if current.is_symlink() or current.is_junction() or not current.is_dir():
             return None
-    folder = _parent(path)
-    names = listing.get(folder)
-    if names is None:
-        try:
-            names = set(os.listdir(current))
-        except OSError:
-            return None
-        listing[folder] = names
-    if parts[-1] not in {_nfc(n) for n in names}:
+    name = _basename(path)
+    if name in ("", ".", "..") or pathlib.PurePath(name).name != name:
         return None
-    exact = next((n for n in names if _nfc(n) == parts[-1]), parts[-1])
-    target = current / exact
+    target = current / name
     try:
         mode = os.lstat(target).st_mode
+        # On case- or Unicode-insensitive filesystems lstat may hit a lookalike.
+        names = listings.get(current) if listings is not None else None
+        if names is None:
+            names = set(os.listdir(current))
+            if listings is not None:
+                listings[current] = names
+        if name not in names:
+            return None
     except OSError:
         return None
-    if stat.S_ISLNK(mode):
+    if stat.S_ISLNK(mode) or target.is_junction():
         return None
     return target if stat.S_ISREG(mode) else "other"
 
@@ -648,9 +793,12 @@ class _Union:
 
 
 class _Resolved:
-    def __init__(self, entity: ResolvedEntity, keys: frozenset[str]) -> None:
+    def __init__(
+        self, entity: ResolvedEntity, keys: frozenset[str], previous: tuple[SavedEntity, ...],
+    ) -> None:
         self.entity = entity
         self.keys = keys
+        self.previous = previous
 
 
 def _live_files(snap: VaultSnapshot) -> set[str]:
@@ -776,7 +924,7 @@ def _resolve(
         elif saved:
             display = _one_line(saved_by_key[saved[0]].name) or spelling[saved[0]]
         else:
-            display = spelling[_key(ordered[0].entity)]
+            display = _one_line(min(facts, key=_fact_order).entity)
         identity = "entity:" + (saved[0] if saved else _key(display))
         display_key = _key(display)
         aliases = sorted(
@@ -800,7 +948,7 @@ def _resolve(
             facts=tuple(f.model_copy(update={"entity": display}) for f in ordered),
             folder=_lca(f.source.file for f in ordered),
         )
-        resolved.append(_Resolved(entity, keys))
+        resolved.append(_Resolved(entity, keys, tuple(saved_by_key[k] for k in saved)))
     resolved.sort(key=lambda r: r.entity.identity)
     return resolved
 
@@ -887,7 +1035,7 @@ class _Allocator:
 
 def _folder_summary_name(folder: str, root_name: str) -> str | None:
     name = _basename(folder) if folder else root_name
-    return f"{name}.md" if name else None
+    return _generated_name(f"{name}.md") if name else None
 
 
 def plan(
@@ -921,6 +1069,7 @@ def plan(
     edited = set(snap.edited)
     manifest = {e.path: e for e in snap.manifest}
     alloc = _Allocator(snap)
+    physical = dict(snap.physical_paths)
 
     # Converter companions keep their path (written by converters, not allocated here).
     converter = {c.source: c for c in snap.companions}
@@ -970,7 +1119,8 @@ def plan(
             e.path for e in snap.manifest
             if e.kind == "companion" and e.sources[:1] == (note,) and _parent(e.path) == _parent(note)
         ]
-        logical.append((f"companion:{note}", "companion", note + ".md", owned))
+        requested = _join(_parent(note), _generated_name(_basename(note) + ".md"))
+        logical.append((f"companion:{note}", "companion", requested, owned))
 
     paths: dict[str, str] = {}
     for identity, kind, requested, owned in logical:
@@ -1000,8 +1150,14 @@ def plan(
     for source in snap.sources:
         by_stem.setdefault(_key(os.path.splitext(_basename(source))[0]), []).append(source)
 
+    original_sources = {
+        e.path: e.sources[0] for e in snap.manifest if e.kind == "companion" and e.sources
+    }
     new_entities: list[SavedEntity] = []
-    for entity in entities:
+    for r in resolved:
+        entity = r.entity
+        path = paths[entity.identity]
+        origin = _physical_generated(path, physical)
         status = _one_line(statuses.get(entity.identity, saved_status.get(entity.identity, "")))
         names = {_key(entity.name), *(_key(a) for a in entity.aliases)}
         own = sorted({s for n in names for s in by_stem.get(n, [])})  # P-3 plain path order
@@ -1010,21 +1166,27 @@ def plan(
             blocks.append(f"**Status:** {status}")
         if own:
             blocks.append(
-                "Your note: " + ", ".join(f"[[{s}|{_file_display(s)}]]" for s in own)
+                "Your note: " + ", ".join(
+                    _link(_physical_file(source, physical), _file_display(source), origin)
+                    for source in own
+                )
             )
         mentions = []
         for fact in entity.facts:
             text = _one_line(fact.text) if fact.kind == "fact" else ""
             mentions.append(
                 f"- {fact.date} — {text or 'mentioned'} — "
-                f"{_source_link(fact.source.file, fact.source.location)}"
+                + _source_link(_physical_file(fact.source.file, physical), fact.source.location, origin)
             )
         blocks.append("## Mentions\n\n" + "\n".join(mentions))
-        path = paths[entity.identity]
         files[entity.identity] = RenderedFile(
             identity=entity.identity, requested_path=path, kind="entity",
             title=_one_line(entity.name), body="\n\n".join(blocks), model=model, sources=(),
             extra=(("aliases", entity.aliases),) if entity.aliases else (),
+            contributors=tuple(sorted({
+                original_sources.get(f.source.file, f.source.file) for f in entity.facts
+            })),
+            previous_entities=r.previous,
         )
         new_entities.append(
             SavedEntity(identity=entity.identity, name=entity.name, path=path, status=status)
@@ -1056,9 +1218,7 @@ def plan(
             AliasRow(name=r.entity.name, aliases=r.entity.aliases)
             for r in members if r.entity.aliases
         )
-        body = "\n".join(
-            [ALIASES_COMMENT, ""] + [f"- {row.name}: {', '.join(row.aliases)}" for row in rows]
-        ).rstrip("\n")
+        body = "\n".join(f"- {row.name}: {', '.join(row.aliases)}" for row in rows)
         files[identity] = RenderedFile(
             identity=identity, requested_path=path, kind="aliases", title="Aliases",
             body=body, model=model, sources=(folder,),
@@ -1073,6 +1233,7 @@ def plan(
     new_folders: list[SavedFolder] = []
     for folder in summary_folders:
         identity = f"folder:{folder}"
+        origin = _physical_generated(paths[identity], physical)
         given = given_summaries.get(folder)
         if given is not None:
             text, summary_model = _one_line(given.text), given.model
@@ -1084,12 +1245,13 @@ def plan(
         for source in snap.sources:
             if _parent(source) == folder:
                 display = _file_display(source)
-                items.append((display, source, f"[[{source}|{display}]]"))
+                items.append((display, source, _link(_physical_file(source, physical), display, origin)))
         links = []
         for sub in summary_folders:
             if sub and _parent(sub) == folder:
                 display = _basename(sub)
-                items.append((display, sub, _page_link(paths[f"folder:{sub}"], display)))
+                target = _physical_generated(paths[f"folder:{sub}"], physical)
+                items.append((display, sub, _link(target, display, origin, page=True)))
                 links.append(f"folder:{sub}")
         items.sort(key=lambda item: (_natkey(item[0]), item[1]))
         contents = "## Contents"
@@ -1099,7 +1261,8 @@ def plan(
         name = _basename(folder) if folder else snap.root_name
         files[identity] = RenderedFile(
             identity=identity, requested_path=paths[identity], kind="folder_summary",
-            title=name, body=body, model=summary_model, sources=(folder,), links=tuple(links),
+            title=_single_line_title(name), body=body, model=summary_model,
+            sources=(folder,), links=tuple(links), link_section_at=len(text) + 2 if text else 0,
         )
         new_folders.append(SavedFolder(folder=folder, summary=text, model=summary_model))
 
@@ -1109,27 +1272,31 @@ def plan(
         for fact in entity.facts:
             linked.setdefault(fact.source.file, set()).add(entity.identity)
 
-    def entities_section(file: str) -> tuple[str, tuple[str, ...]]:
+    def entities_section(file: str, path: str) -> tuple[str, tuple[str, ...]]:
         ids = sorted(
             linked.get(file, ()),
             key=lambda i: (_key(entity_by_id[i].name), entity_by_id[i].name, i),
         )
         if not ids:
             return "", ()
-        lines = [f"- {_page_link(paths[i], entity_by_id[i].name)}" for i in ids]
+        origin = _physical_generated(path, physical)
+        lines = [
+            "- " + _link(_physical_generated(paths[i], physical), entity_by_id[i].name, origin, page=True)
+            for i in ids
+        ]
         return ENTITIES_HEADING + "\n\n" + "\n".join(lines), tuple(ids)
 
     for note in text_notes:
         identity = f"companion:{note}"
-        body, links = entities_section(note)
+        body, links = entities_section(note, paths[identity])
         files[identity] = RenderedFile(
             identity=identity, requested_path=paths[identity], kind="companion",
-            title=_basename(note), body=body, model=model, sources=(note,),
+            title=_single_line_title(_basename(note)), body=body, model=model, sources=(note,),
             source_hash=text_hashes[note], links=links,
         )
     for companion in sorted(converter.values(), key=lambda c: c.source):
         identity = f"companion:{companion.source}"
-        section, links = entities_section(companion.path)
+        section, links = entities_section(companion.path, companion.path)
         body = companion.body
         if section:
             body = f"{body}\n\n{section}" if body else section
@@ -1138,6 +1305,7 @@ def plan(
             title=companion.title, body=body, model=companion.model,
             sources=(companion.source,), source_hash=companion.source_hash,
             extra=companion.extra, links=links,
+            link_section_at=len(companion.body) + 2 if companion.body and section else 0,
         )
 
     # Order: aliases, entity, folder summaries deepest first, companions (links resolved last).
@@ -1174,23 +1342,37 @@ def plan(
         kept_edited=tuple(sorted(edited)),
         state=new_state,
         previous=state,
+        manifest=snap.manifest,
+        physical_paths=snap.physical_paths,
+        root_binding=snap.root_binding,
     )
 
 
 # ---------------------------------------------------------------- write
 
 
-def _still_ours(root_path: pathlib.Path, entry: ManifestEntry) -> bool:
-    """False if a file sits at the entry's exact path with a different hash (user edit)."""
-    found = _on_disk(root_path, entry.path, {})
-    if found is None:
-        return True
-    if found == "other":
-        return False
-    try:
-        return hash_file(found) == entry.hash
-    except OSError:
-        return False
+def _linked_body(
+    file: RenderedFile, origin: str, planned: Mapping[str, RenderedFile],
+    overrides: Mapping[str, str | None], physical: Mapping[str, str],
+) -> str:
+    replacements: dict[str, str | None] = {}
+    for identity in file.links:
+        if identity not in overrides:
+            continue
+        target = planned[identity]
+        old = _link(_physical_generated(target.requested_path, physical), target.title, origin, page=True)
+        replacement = overrides[identity]
+        replacements["- " + old] = (
+            None if replacement is None else "- " + _link(replacement, target.title, origin, page=True)
+        )
+    if not replacements:
+        return file.body
+    prefix, section = file.body[:file.link_section_at], file.body[file.link_section_at:]
+    lines = (replacements.get(line, line) for line in section.split("\n"))
+    section = "\n".join(line for line in lines if line is not None)
+    if section.rstrip("\n") == ENTITIES_HEADING:
+        return prefix.rstrip("\n")  # all writer entity links failed; keep only the converter body
+    return prefix + section
 
 
 def write(
@@ -1210,76 +1392,114 @@ def write(
         raise TypeError(f"expected WriterPlan, got {type(plan).__name__}")
     if not isinstance(manifest, Manifest):
         raise TypeError(f"expected Manifest, got {type(manifest).__name__}")
-    root_path = pathlib.Path(os.fsdecode(os.fspath(root))).absolute()
+    if plan.root_binding is None:
+        raise ArchivistError("Writers can only publish a plan bound to a vault snapshot")
+    physical_root, dev, ino = plan.root_binding
+    root_path = pathlib.Path(physical_root)
+    root_identity = (dev, ino)
+    try:
+        supplied = pathlib.Path(os.fsdecode(os.fspath(root))).resolve(strict=True)
+        manifest_root = manifest.root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ArchivistError(f"notes root changed since Writers snapshot: {root_path}") from exc
+    if supplied != root_path or manifest_root != root_path:
+        raise ArchivistError(f"notes root changed since Writers snapshot: {root_path}")
+    _check_bound_root(root_path, root_identity)
     generated = now if now is not None else datetime.now(UTC)
 
     written: list[str] = []
     removed: list[str] = []
     kept: set[str] = set(plan.kept_edited)
     errors: list[WriteProblem] = []
-    moved: dict[str, tuple[str, str]] = {}
+    retarget: dict[str, str | None] = {}  # physical path override; None means no safe target
     actual: dict[str, str] = {}
     failed: set[str] = set()
 
+    physical = dict(plan.physical_paths)
+    expected = {entry.path: entry for entry in plan.manifest}
+    restored: dict[str, SavedEntity] = {}
+    protected_paths: set[str] = set()
+    planned = {file.identity: file for file in plan.files}
+    reserved: dict[str, set[str]] = {}
+    for path in expected.keys() | {file.requested_path for file in plan.files}:
+        reserved.setdefault(_parent(path), set()).add(_basename(path))
+
     for file in plan.files:
-        body = file.body
-        for identity in file.links:
-            if identity in moved:
-                old, new = moved[identity]
-                body = body.replace(f"[[{_page_target(old)}|", f"[[{_page_target(new)}|")
-        hidden: list[ManifestEntry] = []
-        if file.kind == "entity":
-            folder, name = _parent(file.requested_path), _basename(file.requested_path)
-            for entry in manifest.entries():
-                if entry.kind == "entity" and _parent(entry.path) == folder:
-                    k = _ladder_index(_basename(entry.path), name)
-                    if k is not None and k > 0:
-                        hidden.append(entry)
-            for entry in hidden:
-                manifest.remove(entry.path)
+        origin = _physical_generated(file.requested_path, physical)
+        body = _linked_body(file, origin, planned, retarget, physical)
+        requested = file.requested_path
+        owned = (expected[requested],) if requested in expected else ()
+        folder = _parent(requested)
         path: str | None = None
         try:
             path = write_generated(
-                root, manifest, path=file.requested_path, kind=file.kind, title=file.title,
+                root_path, manifest, path=requested, kind=file.kind, title=file.title,
                 body=body, model=file.model, sources=file.sources,
                 source_hash=file.source_hash, extra=dict(file.extra), generated=generated,
+                comment=ALIASES_COMMENT if file.kind == "aliases" else WARNING,
+                existing_parent=_parent(origin), root_identity=root_identity,
+                owned_entries=owned, reserved_names=reserved[folder],
             )
-        except EditedFileError:
-            kept.add(file.requested_path)
-            failed.add(file.identity)
+        except EditedFileError as exc:
+            kept.add(requested)
+            if any(previous.path != requested for previous in file.previous_entities):
+                errors.append(WriteProblem(path=requested, message=str(exc)[:500], sources=file.contributors))
         except (ArchivistError, OSError) as exc:
-            errors.append(WriteProblem(path=file.requested_path, message=str(exc)[:500]))
-            failed.add(file.identity)
-        finally:
-            for entry in hidden:
-                if entry.path != path:
-                    manifest.record(entry)
+            errors.append(WriteProblem(path=requested, message=str(exc)[:500], sources=file.contributors))
         if path is None:
+            failed.add(file.identity)
+            retarget[file.identity] = None
+            for previous in file.previous_entities:
+                protected_paths.add(previous.path)
+                restored[previous.identity] = previous
+            # A failed merge may have several previous targets; never guess which one to link.
+            if len(file.previous_entities) == 1:
+                old_path = file.previous_entities[0].path
+                old_file = _physical_generated(old_path, physical)
+                entry = expected.get(old_path)
+                try:
+                    _check_bound_root(root_path, root_identity)
+                except ArchivistError:
+                    pass  # unsafe to read or link to a target in a rebound root
+                else:
+                    disk = _on_disk(root_path, old_path, _parent(old_file))
+                    if (
+                        isinstance(disk, pathlib.Path) and entry is not None
+                        and entry.kind == "entity" and manifest.get(old_path) == entry
+                        and _has_marker(str(disk))
+                    ):
+                        retarget[file.identity] = old_file
             continue
         written.append(path)
         actual[file.identity] = path
         if path != file.requested_path:
-            moved[file.identity] = (file.requested_path, path)
+            retarget[file.identity] = _physical_generated(path, physical)
 
     for stale_path in plan.stale_owned_paths:
         entry = manifest.get(stale_path)
-        if entry is None:
+        if entry is None or entry != expected.get(stale_path):
             continue
-        if stale_path in actual.values():
-            continue  # reused by this write
+        if stale_path in protected_paths or stale_path in actual.values():
+            continue  # a failed move keeps its prior page; never delete a reused path
         try:
-            if not _still_ours(root_path, entry):
-                kept.add(stale_path)
-                continue
-            remove_generated(root, manifest, stale_path)
+            folder = _parent(stale_path)
+            parent = physical.get(folder, folder)
+            remove_generated(
+                root_path, manifest, stale_path, existing_parent=parent,
+                expected_entry=entry, root_identity=root_identity,
+            )
             removed.append(stale_path)
+        except EditedFileError:
+            kept.add(stale_path)
         except (ArchivistError, OSError) as exc:
             errors.append(WriteProblem(path=stale_path, message=str(exc)[:500]))
 
     # State with actual paths; aliases baselines only for files actually written.
-    entities = tuple(
-        s.model_copy(update={"path": actual.get(s.identity, s.path)}) for s in plan.state.entities
-    )
+    entities = {
+        s.identity: s.model_copy(update={"path": actual.get(s.identity, s.path)})
+        for s in plan.state.entities if s.identity not in failed
+    }
+    entities.update(restored)
     previous_baselines = {b.path: b for b in plan.previous.aliases}
     planned_aliases = {f.requested_path: f.identity for f in plan.files if f.kind == "aliases"}
     aliases: list[SavedAliases] = []
@@ -1293,7 +1513,7 @@ def write(
         else:
             aliases.append(base.model_copy(update={"path": actual[identity]}))
     state = WriterState(
-        entities=entities,
+        entities=tuple(entities[identity] for identity in sorted(entities)),
         folders=plan.state.folders,
         aliases=tuple(sorted(aliases, key=lambda b: b.path)),
     )
