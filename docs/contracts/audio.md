@@ -20,13 +20,16 @@ class SpeechModel(Protocol):
 
 def convert_audio(path: str | os.PathLike, model: SpeechModel) -> AudioText: ...
 
-def open_faster_whisper(model_path: str | os.PathLike, *, model_id: str, compute_type: str = "float16") -> SpeechModel: ...
-def open_pywhispercpp(model_path: str | os.PathLike, *, model_id: str) -> SpeechModel: ...
+def open_faster_whisper(model_path: str | os.PathLike, *, model_id: str, compute_type: str = "float16",
+                        device_index: int = 0, files: Mapping[str, Path] | None = None) -> SpeechModel: ...
+def open_pywhispercpp(model_path: str | os.PathLike, *, model_id: str,
+                     device_index: int = 0) -> SpeechModel: ...
+# Native adapter instances additionally expose idempotent close().
 ```
 
 - P-73: Decode the first audio stream with PyAV, resample to mono 16 kHz normalized `float32` PCM, include the resampler tail, and pass a contiguous 1-D array to the adapter. Mixed silence/content is the model's job; if the input cannot be opened/decoded or has no decodable samples, raise `ConversionError` naming the source. For a valid audio stream with no recognized speech, the body is empty.
 - P-74: Stable sort segments by start time; floor timestamps to whole seconds, pad hours to at least two digits. For each non-blank segment strip and collapse whitespace in text, write `[HH:MM:SS] text`; preserve spoken language and do not translate. Nonempty body ends in exactly one LF. Model field is the supplied `model_id`.
-- P-75: Lazily import backend bindings. Faster-whisper receives a local directory, `local_files_only=True`, device CUDA, the specified compute type, task transcribe and no fixed language. Iterate lazy segments before returning. Pywhispercpp receives an existing local file path (no symbolic model names), GPU on, auto language, no translation; convert integer centiseconds into seconds. Look up the detected language using the installed binding's API. No CPU fallback in either adapter. Surface an intelligible error on GPU/runtime failure (chain cause); benchmark verifies actual GPU use independently.
+- P-75: Lazily import backend bindings. Faster-whisper receives a local directory, `local_files_only=True`, device CUDA, the specified compute type, task transcribe and no fixed language. Iterate lazy segments before returning. Pywhispercpp receives an existing local file path (no symbolic model names), GPU on, auto language, no translation; convert integer centiseconds into seconds. Look up the detected language using the installed binding's API. No CPU fallback in either adapter. Verify reported CUDA placement/ordinal, and accept descriptor-pinned verified inputs (the optional CTranslate2 file map is exact; never probe missing siblings in that mode). The resident adapter closes native resources deterministically. Disable ONNX Runtime telemetry and the CUDA driver disk cache before native dependency startup. Surface an intelligible error on GPU/runtime failure (chain cause); benchmark verifies actual GPU use independently.
 - P-76: Integration tests use a small generated WAV and a fake `SpeechModel` (no model files needed). Unit tests cover decoding, shape/sample rate, formatting, ordering, error handling, and both adapters using library doubles where GPU testing is unavailable.
 
 ## Benchmark

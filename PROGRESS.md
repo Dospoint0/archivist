@@ -9,7 +9,7 @@ Updated by the lead agent after each module passes.
 | Model catalog and probe | CAT-1–3 hidden 113/113, CAT-4/5 hidden 64/64; reviewed and hardened | Codex, Claude, subagents | 4 | Real CUDA JSON generation confirmed on Qwen3.5-0.8B; release proof incomplete, transient transfer resumability pending |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
-| Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |
+| Audio converter | hidden 18/18; scoped CUDA loaders, deterministic close, telemetry/cache guard | Codex, Claude, subagents | 3 | Both native backends initialize on CUDA; real speech model comparison pending bounded download retries |
 | Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
@@ -27,7 +27,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Environment
 
-- Open: faster-whisper imports onnxruntime, which writes a telemetry device ID and DB under `~/.cache/Microsoft/DeveloperTools/.onnxruntime` on import. Fix in the audio follow-up (Index already avoids it).
+- Index and speech startup set `ORT_DISABLE_TELEMETRY=1` before dependency imports. The speech loaders and repo benchmark commands also disable the CUDA driver's disk cache rather than writing into the home directory.
 
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
 - The system supplies CUDA 13; the official llama-cpp-python 0.3.19 cu124 wheel uses the CUDA 12 runtime and cuBLAS from the owner-approved NVIDIA pip packages (S-36). GPU offload capability was detected; actual inference and memory fit are not yet measured. CTranslate2 detects CUDA, and the installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
