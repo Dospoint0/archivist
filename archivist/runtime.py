@@ -10,19 +10,21 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import importlib
 import os
 import re
 import stat
-import tempfile
+import struct
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from archivist.catalog import (
     Artifact,
@@ -66,6 +68,9 @@ _LEDGER = "DOWNLOADS.md"
 _LOCK_FILE = ".download.lock"
 _STAGING = ".staging"
 _UNCOUNTED = frozenset({_LEDGER, _LOCK_FILE, ".gpu.lock"})
+_RESERVED = frozenset(map(_path_key, (*_UNCOUNTED, _STAGING)))
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _LEDGER_HEADER = "| File | Source | Size (bytes) | Purpose |"
 _LEDGER_RULE = "| --- | --- | --- | --- |"
 _CHUNK = 1 << 20
@@ -77,6 +82,10 @@ class ModelSetupError(ArchivistError):
 
 class ModelRuntimeError(ArchivistError):
     """A model could not be loaded, borrowed or released."""
+
+
+class _FatalCleanupError(ModelRuntimeError):
+    """A failed load may still own native resources; do not attempt another."""
 
 
 class _Record(BaseModel):
@@ -101,6 +110,22 @@ class ModelStore(_Record):
     mode: Literal["developer_repo", "app_data", "predownloaded"]
 
     _validate_root = field_validator("root")(_absolute)
+    _dev_binding: tuple[Path, int, int] | None = PrivateAttr(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        # Download authority is local provenance, not part of the public value.
+        if not isinstance(other, ModelStore):
+            return NotImplemented
+        return (self.root, self.mode) == (other.root, other.mode)
+
+
+def _model_path(path: str) -> str:
+    _artifact_path(path)
+    if _path_key(path.split("/", 1)[0]) in _RESERVED:
+        raise ValueError(f"reserved model-store path: {path!r}")
+    if any(char in path for char in "\x85\u2028\u2029"):
+        raise ValueError(f"model path must be on one line: {path!r}")
+    return path
 
 
 def _check_purpose(purpose: str) -> str:
@@ -121,7 +146,7 @@ class DownloadPlan(_Record):
 
     @model_validator(mode="after")
     def _validate_files(self) -> DownloadPlan:
-        paths = [file.path for file in self.files]
+        paths = [_model_path(file.path) for file in self.files]
         if paths != sorted(paths) or len({_path_key(path) for path in paths}) != len(paths):
             raise ValueError("plan files must be unique and sorted by path")
         if self.total_bytes != sum(file.size_bytes for file in self.files):
@@ -308,7 +333,11 @@ class RuntimeManager:
             self._closed = True
             handles, self._resident = self._resident, []
             self._resident_key, self._resident_roles = None, {}
-            failures = _close_all(reversed(handles))
+            self._owner = threading.get_ident()
+            try:
+                failures = _close_all(reversed(handles))
+            finally:
+                self._owner = None
         if failures:
             raise ModelRuntimeError(
                 f"{len(failures)} model handle(s) failed to close: {failures[0]!r}"
@@ -362,6 +391,12 @@ class RuntimeManager:
             failures = _close_all(reversed(loaded))
             if failures:
                 self._broken = f"cleanup after a failed load failed: {failures[0]!r}"
+                if not isinstance(exc, Exception):
+                    exc.add_note(self._broken)
+                    raise
+                raise ModelRuntimeError(f"loading profile {profile_id!r} failed: {exc}; {self._broken}") from exc
+            if isinstance(exc, _FatalCleanupError):
+                self._broken = str(exc)
             if isinstance(exc, ModelRuntimeError) or not isinstance(exc, Exception):
                 raise
             raise ModelRuntimeError(f"loading profile {profile_id!r} failed: {exc}") from exc
@@ -399,42 +434,118 @@ def _remember(real: Path, info: os.stat_result, sha256: str) -> None:
         _FINGERPRINTS[str(real)] = (_fingerprint(info), sha256)
 
 
-def _sha256_file(path: Path) -> str:
-    with open(path, "rb") as handle:
-        return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+@contextlib.contextmanager
+def _open_dir(path: Path, *, create: bool = False) -> Iterator[int]:
+    """Walk absolute paths without following links, retaining the final directory."""
+    if not getattr(os, "O_NOFOLLOW", 0) or os.open not in os.supports_dir_fd:
+        raise OSError("this platform lacks safe descriptor-relative model store access")
+    fd = os.open(path.anchor, _DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            if part == "..":
+                raise OSError(f"unsafe directory path {str(path)!r}")
+            child = _open_child(fd, part, create=create)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
 
 
-def _inspect(root: Path, artifact: Artifact) -> tuple[Path, str | None]:
-    """Return the artifact's path in the store and a problem description, if any."""
+def _open_child(fd: int, name: str, *, create: bool = False) -> int:
+    if create:
+        try:
+            os.mkdir(name, dir_fd=fd)
+        except FileExistsError:
+            pass
+        else:
+            os.fsync(fd)  # Persist each new directory entry before relying on it.
+    return os.open(name, _DIR_FLAGS, dir_fd=fd)
+
+
+@contextlib.contextmanager
+def _descend(fd: int, parts: tuple[str, ...], *, create: bool = False) -> Iterator[int]:
+    with contextlib.ExitStack() as stack:
+        for part in parts:
+            fd = _open_child(fd, part, create=create)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def _check_entry(parent: int, name: str, info: os.stat_result) -> None:
+    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if _fingerprint(current) != _fingerprint(info):
+        raise OSError(f"{name!r} changed during model setup")
+
+
+def _check_directory(path: Path, fd: int) -> None:
+    with _open_dir(path) as current:
+        if not os.path.samestat(os.fstat(fd), os.fstat(current)):
+            raise OSError(f"directory {str(path)!r} changed during model setup")
+
+
+def _read_verified(fd: int, path: Path, artifact: Artifact, *, cached: bool) -> os.stat_result:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("not a regular file")
+    if info.st_size != artifact.size_bytes:
+        raise ValueError(f"size {info.st_size} bytes, expected {artifact.size_bytes}")
+    with _FINGERPRINT_LOCK:
+        match = _FINGERPRINTS.get(str(path)) == (_fingerprint(info), artifact.sha256)
+    if not (cached and match):
+        with os.fdopen(os.dup(fd), "rb") as source:
+            source.seek(0)
+            # Read only as much as the trusted manifest permits, even if a writer
+            # grows the opened file while it is being measured.
+            digest = hashlib.sha256()
+            remaining = artifact.size_bytes
+            while remaining and (chunk := source.read(min(_CHUNK, remaining))):
+                digest.update(chunk)
+                remaining -= len(chunk)
+        found = "sha256:" + digest.hexdigest()
+        if remaining or found != artifact.sha256:
+            raise ValueError(f"SHA-256 mismatch (found {found}, expected {artifact.sha256})")
+    if _fingerprint(os.fstat(fd)) != _fingerprint(info):
+        raise OSError("changed while it was being verified")
+    return info
+
+
+@contextlib.contextmanager
+def _open_artifact(root: Path, path: Path) -> Iterator[tuple[Path, int]]:
+    real_root = root.resolve(strict=True)
+    real = path.resolve(strict=True)
+    if not real.is_relative_to(real_root):
+        raise ValueError("symlink escapes the model store")
+    relative = real.relative_to(real_root)
+    if not relative.parts:
+        raise ValueError("not a regular file")
+    _model_path(relative.as_posix())
+    with _open_dir(real_root) as root_fd, _descend(root_fd, relative.parts[:-1]) as parent:
+        fd = os.open(real.name, _READ_FLAGS, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            yield real, fd
+            _check_entry(parent, real.name, info)
+            _check_directory(real.parent, parent)
+            if (root.resolve(strict=True) != real_root or path.resolve(strict=True) != real
+                    or _fingerprint(os.fstat(fd)) != _fingerprint(info)):
+                raise OSError("symlink changed while the model was being verified")
+        finally:
+            os.close(fd)
+
+
+def _inspect(root: Path, artifact: Artifact, *, cached: bool = False) -> tuple[Path, str | None]:
+    """Verify the opened inode, then check the store path still maps to it."""
     candidate = root.joinpath(*artifact.path.split("/"))
     try:
-        real_root = root.resolve(strict=True)
-    except FileNotFoundError:
-        return candidate, "missing (the store folder does not exist)"
-    except (OSError, RuntimeError) as exc:
-        return candidate, f"store folder unreadable: {exc}"
-    try:
-        real = candidate.resolve(strict=True)
+        with _open_artifact(root, candidate) as (real, fd):
+            info = _read_verified(fd, real, artifact, cached=cached)
     except FileNotFoundError:
         return candidate, "missing"
+    except ValueError as exc:
+        return candidate, str(exc)
     except (OSError, RuntimeError) as exc:
         return candidate, f"unreadable: {exc}"
-    if real != real_root and real_root not in real.parents:
-        return candidate, "symlink escapes the model store"
-    try:
-        info = os.stat(real)
-        if not stat.S_ISREG(info.st_mode):
-            return candidate, "not a regular file"
-        if info.st_size != artifact.size_bytes:
-            return candidate, f"size {info.st_size} bytes, expected {artifact.size_bytes}"
-        digest = _sha256_file(real)
-        after = os.stat(real)
-    except OSError as exc:
-        return candidate, f"unreadable: {exc}"
-    if digest != artifact.sha256:
-        return candidate, f"SHA-256 mismatch (found {digest}, expected {artifact.sha256})"
-    if _fingerprint(after) != _fingerprint(info):
-        return candidate, "changed while it was being verified"
     _remember(real, info, artifact.sha256)
     return candidate, None
 
@@ -444,6 +555,7 @@ def _unique_artifacts(files: Iterable[Artifact]) -> tuple[Artifact, ...]:
     for file in files:
         if not isinstance(file, Artifact):
             raise ValueError(f"expected an Artifact, got {type(file).__name__}")
+        _model_path(file.path)
         previous = seen.setdefault(_path_key(file.path), file)
         if previous != file:
             raise ValueError(
@@ -479,12 +591,17 @@ def resolve_model_store(
 
     if dev_repo_root is not None:
         models = absolute(dev_repo_root, "the developer repository root") / "models"
-        if models.is_symlink() or not models.is_dir():
+        try:
+            with _open_dir(models) as fd:
+                info = os.fstat(fd)
+        except OSError as exc:
             raise ModelSetupError(
-                f"{str(models)!r} must be an existing real directory (the repo models/ folder)"
-            )
+                f"{str(models)!r} must be an existing real directory (the repo models/ folder): {exc}"
+            ) from exc
         if override is None:
-            return ModelStore(root=models, mode="developer_repo")
+            store = ModelStore(root=models, mode="developer_repo")
+            store._dev_binding = (models, info.st_dev, info.st_ino)
+            return store
         real = existing_dir(absolute(override, "the model folder override"), "model override")
         real_models = models.resolve()
         if real != real_models and real_models not in real.parents:
@@ -542,42 +659,83 @@ def plan_downloads(
 
 
 @contextlib.contextmanager
-def _store_lock(root: Path) -> Iterator[None]:
-    path = root / _LOCK_FILE
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+def _store_lock(root: Path, root_fd: int) -> Iterator[Callable[[], None]]:
+    import fcntl
+
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(_LOCK_FILE, flags, 0o644, dir_fd=root_fd)
     try:
-        fd = os.open(path, flags, 0o644)
-    except OSError as exc:
-        raise ModelSetupError(f"cannot open the store lock {str(path)!r}: {exc}") from exc
-    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ModelSetupError(f"{str(root / _LOCK_FILE)!r} must be a regular file")
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+            # Also lock the directory, so replacing the named lock cannot permit
+            # a second Archivist downloader to enter the same store.
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
             raise ModelSetupError(
-                f"another model download holds {str(path)!r}; wait for it to finish"
+                f"another model download holds {str(root / _LOCK_FILE)!r}; wait for it to finish"
             ) from exc
-        yield
+
+        def check_lock() -> None:
+            _check_directory(root, root_fd)
+            _check_entry(root_fd, _LOCK_FILE, os.fstat(fd))
+
+        check_lock()
+        yield check_lock
     finally:
-        os.close(fd)  # Closing the descriptor releases the lock.
+        os.close(fd)  # The directory is also closed by the caller.
 
 
 def _ledger_cells(line: str) -> list[str] | None:
     if not (line.startswith("| ") and line.endswith(" |")) or len(line) < 4:
         return None
-    return [cell.strip() for cell in re.split(r"(?<!\\)\|", line[2:-2])]
+    cells = [[]]
+    chars = iter(line[2:-2])
+    for char in chars:
+        if char == "\\":
+            following = next(chars, "")
+            if following not in ("\\", "|"):
+                cells[-1].append(char)
+            cells[-1].append(following)
+        elif char == "|":
+            cells.append([])
+        else:
+            cells[-1].append(char)
+    fields = ["".join(cell) for cell in cells]
+    for index in range(len(fields)):
+        field = fields[index]
+        if index:
+            if not field.startswith(" "):
+                return None
+            field = field[1:]
+        if index != len(fields) - 1:
+            if not field.endswith(" "):
+                return None
+            field = field[:-1]
+        fields[index] = field
+    return fields
+
+
+def _ledger_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _web_url(url: str) -> tuple[str, str, int | None]:
+    """Parse a credential-free HTTP(S) URL without silently stripping controls."""
+    if any(char.isspace() or ord(char) < 32 or char == "\x7f" for char in url) or "\\" in url:
+        raise ValueError("URL contains whitespace, controls or a backslash")
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
+        raise ValueError("expected an HTTP(S) URL with a host and no user information")
+    return parsed.scheme, parsed.hostname, parsed.port
 
 
 def _ledger_rows(text: str) -> tuple[list[tuple[str, str, int]], int]:
     """Parse the ledger; return its rows and the line index after the last row."""
     lines = text.splitlines()
-    start = next((index for index, line in enumerate(lines) if line.startswith("|")), None)
+    start = next((index for index, line in enumerate(lines) if line.lstrip().startswith("|")), None)
     if start is None or lines[start] != _LEDGER_HEADER or (
         start + 1 >= len(lines) or lines[start + 1] != _LEDGER_RULE
     ):
@@ -590,196 +748,271 @@ def _ledger_rows(text: str) -> tuple[list[tuple[str, str, int]], int]:
         cells = _ledger_cells(lines[end])
         if cells is None or len(cells) != 4:
             raise ModelSetupError(f"malformed ledger row on line {end + 1}: {lines[end]!r}")
-        file, url, size, _purpose = cells
+        file, url, size, purpose = cells
         try:
-            _artifact_path(file)
+            _model_path(file)
+            _web_url(url)
+            _check_purpose(purpose)
+            if re.fullmatch(r"[0-9]+", size) is None:
+                raise ValueError("size must contain decimal digits")
+            count = int(size)
         except ValueError as exc:
-            raise ModelSetupError(f"invalid file in ledger line {end + 1}: {file!r}") from exc
-        parsed = urlsplit(url)
-        if parsed.scheme not in ("https", "http") or not parsed.netloc or any(
-            char.isspace() for char in url
-        ):
-            raise ModelSetupError(f"invalid source URL in ledger line {end + 1}: {url!r}")
-        if re.fullmatch(r"[0-9]+", size) is None:
-            raise ModelSetupError(f"invalid size in ledger line {end + 1}: {size!r}")
-        rows.append((file, url, int(size)))
+            raise ModelSetupError(
+                f"invalid ledger row on line {end + 1}: {lines[end]!r}: {exc}"
+            ) from exc
+        rows.append((file, url, count))
         end += 1
     if any(line.strip() for line in lines[end:]):
         raise ModelSetupError("only blank lines may follow the ledger table")
     return rows, end
 
 
-def _untracked_bytes(root: Path, tracked: set[tuple[str, int]]) -> int:
-    def fail(exc: OSError) -> None:
-        raise exc
-
-    total = 0
-    for folder, _dirs, names in os.walk(root, onerror=fail, followlinks=False):
-        for name in names:
-            full = os.path.join(folder, name)
-            relative = os.path.relpath(full, root).replace(os.sep, "/")
+def _untracked_bytes(root_fd: int, tracked: set[tuple[str, int]]) -> int:
+    def walk(fd: int, prefix: str) -> int:
+        total = 0
+        for name in os.listdir(fd):
+            relative = prefix + name
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if relative in _UNCOUNTED:
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"reserved entry {relative!r} must be a regular file")
                 continue
-            info = os.lstat(full)
-            if stat.S_ISREG(info.st_mode) and (relative, info.st_size) not in tracked:
+            if stat.S_ISDIR(info.st_mode):
+                child = _open_child(fd, name)
+                try:
+                    if not os.path.samestat(info, os.fstat(child)):
+                        raise OSError(f"directory {relative!r} changed during accounting")
+                    total += walk(child, relative + "/")
+                    _check_entry(fd, name, info)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode) and (relative, info.st_size) not in tracked:
                 total += info.st_size
+        return total
+
+    before = os.fstat(root_fd)
+    total = walk(root_fd, "")
+    if _fingerprint(before) != _fingerprint(os.fstat(root_fd)):
+        raise OSError("store changed during accounting")
     return total
 
 
-def _reserve(root: Path, plan: DownloadPlan) -> None:
-    """Check the developer 30 GB hard stop and append ledger rows (P-72)."""
-    ledger = root / _LEDGER
+def _new_temp(parent: int, prefix: str, suffix: str) -> tuple[int, str]:
+    # O_EXCL keeps staging isolated; relative opens are tied to the directory
+    # already checked, not to paths a caller can replace with a symlink.
+    name = f"{prefix}{uuid.uuid4().hex}{suffix}"
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    return fd, name
+
+
+def _discard_temp(parent: int, name: str, fd: int) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            os.unlink(name, dir_fd=parent)
+
+
+def _reserve(root: Path, root_fd: int, plan: DownloadPlan, check_lock: Callable[[], None]) -> None:
+    """Reconcile, record and durably publish ledger reservations before transfer."""
     try:
-        if not stat.S_ISREG(os.lstat(ledger).st_mode):
-            raise ModelSetupError(f"{str(ledger)!r} must be a regular file")
-        text = ledger.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise ModelSetupError(
-            f"hard stop: the download ledger {str(ledger)!r} is missing; tell the lead"
-        ) from exc
-    except (OSError, UnicodeError) as exc:
-        raise ModelSetupError(f"hard stop: cannot read the ledger {str(ledger)!r}: {exc}") from exc
+        fd = os.open(_LEDGER, _READ_FLAGS, dir_fd=root_fd)
+        with os.fdopen(fd, "r", encoding="utf-8") as ledger:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ModelSetupError("the ledger must be a regular file")
+            text = ledger.read()
+            _check_entry(root_fd, _LEDGER, info)
+            rows, end = _ledger_rows(text)
+            reservations = set(rows)
+            untracked = _untracked_bytes(root_fd, {(file, size) for file, _url, size in rows})
+            new = [a for a in plan.files if (a.path, a.url, a.size_bytes) not in reservations]
+            reserved = sum(size for _file, _url, size in reservations)
+            total = reserved + sum(a.size_bytes for a in new) + untracked
+            if total > DEV_DOWNLOAD_CAP_BYTES:
+                raise ModelSetupError(
+                    f"{total} bytes ({reserved} reserved, {untracked} untracked, "
+                    f"{total - reserved - untracked} new) would exceed the developer cap of "
+                    f"{DEV_DOWNLOAD_CAP_BYTES} bytes; nothing was downloaded"
+                )
+            if not new:
+                check_lock()
+                _check_entry(root_fd, _LEDGER, info)
+                os.fsync(fd)
+                os.fsync(root_fd)
+                return
+            purpose = _ledger_escape(plan.purpose)
+            added = [
+                f"| {_ledger_escape(a.path)} | {_ledger_escape(a.url)} | {a.size_bytes} | {purpose} |"
+                for a in new
+            ]
+            lines = text.splitlines()
+            updated = "\n".join([*lines[:end], *added, *lines[end:]]) + "\n"
+            temp_fd, temp = _new_temp(root_fd, ".DOWNLOADS.md.", ".tmp")
+            try:
+                with os.fdopen(os.dup(temp_fd), "w", encoding="utf-8", newline="\n") as out:
+                    out.write(updated)
+                    out.flush()
+                    os.fchmod(temp_fd, stat.S_IMODE(info.st_mode) & 0o777)
+                    os.fsync(temp_fd)
+                check_lock()
+                _check_entry(root_fd, _LEDGER, info)
+                _check_entry(root_fd, temp, os.fstat(temp_fd))
+                os.replace(temp, _LEDGER, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                os.fsync(root_fd)
+            finally:
+                try:
+                    _discard_temp(root_fd, temp, temp_fd)
+                finally:
+                    os.close(temp_fd)
+    except (OSError, UnicodeError, ModelSetupError) as exc:
+        raise ModelSetupError(f"hard stop: cannot reserve {root / _LEDGER}: {exc}; tell the lead") from exc
+
+
+def _check_download_url(url: str) -> None:
     try:
-        rows, end = _ledger_rows(text)
-    except ModelSetupError as exc:
-        raise ModelSetupError(f"hard stop: {exc} ({str(ledger)!r}); tell the lead") from exc
-    reservations = set(rows)
-    try:
-        untracked = _untracked_bytes(root, {(file, size) for file, _url, size in rows})
-    except OSError as exc:
-        raise ModelSetupError(
-            f"hard stop: cannot account for files under {str(root)!r}: {exc}; tell the lead"
-        ) from exc
-    new = [a for a in plan.files if (a.path, a.url, a.size_bytes) not in reservations]
-    reserved = sum(size for _file, _url, size in reservations)
-    total = reserved + sum(a.size_bytes for a in new) + untracked
-    if total > DEV_DOWNLOAD_CAP_BYTES:
-        raise ModelSetupError(
-            f"hard stop: {total} bytes ({reserved} reserved, {untracked} untracked, "
-            f"{total - reserved - untracked} new) would exceed the developer cap of "
-            f"{DEV_DOWNLOAD_CAP_BYTES} bytes; nothing was downloaded; tell the lead"
-        )
-    if not new:
-        return
-    purpose = plan.purpose.replace("|", "\\|")
-    added = [f"| {a.path} | {a.url} | {a.size_bytes} | {purpose} |" for a in new]
-    lines = text.splitlines()
-    updated = "\n".join([*lines[:end], *added, *lines[end:]]) + "\n"
-    fd, temp = tempfile.mkstemp(dir=root, prefix=".DOWNLOADS.md.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(updated)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, ledger)
-    except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(temp)
-        raise ModelSetupError(f"cannot update the ledger {str(ledger)!r}: {exc}") from exc
+        scheme, host, port = _web_url(url)
+        if scheme != "https":
+            raise ValueError("non-HTTPS model URL")
+        if port not in (None, 443) or "#" in url or not (
+            host == "huggingface.co" or host == "cdn-lfs.huggingface.co"
+            or re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.hf\.co", host)
+        ):
+            raise ValueError("outside the public Hugging Face download scope")
+    except ValueError as exc:
+        raise ModelSetupError(f"refusing model URL: {exc}") from exc
 
 
 class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
+        # urllib's implementation drains the redirect body with an unbounded
+        # read. A redirect has no artifact bytes for us; close it unread.
+        try:
+            location = headers.get("Location") or headers.get("URI")
+            if not location:
+                raise ModelSetupError("model download redirect has no destination")
+            if any(char.isspace() or ord(char) < 32 for char in location):
+                raise ModelSetupError("model download redirect contains whitespace or controls")
+            newurl = urljoin(req.full_url, quote(location, safe="!#$%&'()*+,/:;=?@[]|~\\"))
+            redirected = self.redirect_request(req, fp, code, msg, headers, newurl)
+            visited = getattr(req, "redirect_dict", {})
+            if visited.get(newurl, 0) >= self.max_repeats or len(visited) >= self.max_redirections:
+                raise ModelSetupError("model download exceeded the redirect limit")
+            visited[newurl] = visited.get(newurl, 0) + 1
+            redirected.redirect_dict = visited
+        finally:
+            fp.close()
+        return self.parent.open(redirected, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        if urlsplit(newurl).scheme != "https":
-            raise urllib.error.HTTPError(
-                newurl, code, "refusing a redirect away from HTTPS", headers, fp,
-            )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        _check_download_url(newurl)
+        # Create a fresh request. No incoming request headers are inherited.
+        return urllib.request.Request(newurl, headers={"User-Agent": "archivist-model-setup"})
 
 
 def _https_transport(url: str) -> Iterator[bytes]:
-    """Stream ``url`` over HTTPS only, without credentials."""
-    if urlsplit(url).scheme != "https":
-        raise ModelSetupError(f"refusing a non-HTTPS model URL: {url!r}")
+    """Stream from Hugging Face without proxy or authentication configuration."""
+    _check_download_url(url)
     import ssl
 
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()), _HttpsRedirects,
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context),
+        _HttpsRedirects(),
     )
     request = urllib.request.Request(url, headers={"User-Agent": "archivist-model-setup"})
-    with opener.open(request, timeout=60) as response:
-        if urlsplit(response.geturl()).scheme != "https":
-            raise ModelSetupError(f"the download left HTTPS: {response.geturl()!r}")
+    try:
+        response = opener.open(request, timeout=60)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise ModelSetupError(f"model download failed with HTTP status {exc.code}") from exc
+    with response:
+        _check_download_url(response.geturl())
         while chunk := response.read(_CHUNK):
             yield chunk
 
 
-def _make_parent(root: Path, artifact: Artifact) -> Path:
-    """Create the target's folders one by one, never following a link out of the store."""
-    real_root = root.resolve(strict=True)
-    folder = root
-    for part in artifact.path.split("/")[:-1]:
-        folder = folder / part
-        if not os.path.lexists(folder):
-            folder.mkdir()
-        real = folder.resolve(strict=True)
-        if real_root not in real.parents or not real.is_dir():
-            raise ModelSetupError(
-                f"{artifact.path!r} would be written outside {str(root)!r} or over a file"
-            )
-    return root.joinpath(*artifact.path.split("/"))
+def _transfer_one(
+    root: Path, root_fd: int, staging_fd: int, artifact: Artifact, transport: Transport,
+    check_lock: Callable[[], None],
+) -> VerifiedArtifact:
+    parts = tuple(artifact.path.split("/"))
+    target = root.joinpath(*parts)
+    try:
+        with _descend(root_fd, parts[:-1], create=True) as parent_fd:
+            def check_paths() -> None:
+                check_lock()
+                _check_directory(target.parent, parent_fd)
+                _check_directory(root / _STAGING, staging_fd)
 
-
-def _transfer_one(root: Path, staging: Path, artifact: Artifact, transport: Transport) -> Path:
-    try:
-        target = _make_parent(root, artifact)
-        fd, temp_name = tempfile.mkstemp(dir=staging, prefix="download-", suffix=".part")
-    except OSError as exc:
-        raise ModelSetupError(f"cannot prepare {artifact.path!r} in {str(root)!r}: {exc}") from exc
-    temp = Path(temp_name)
-    try:
-        out = os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
-        temp.unlink()
-        raise
-    try:
-        digest = hashlib.sha256()
-        received = 0
-        chunks: Iterable[bytes] = ()
-        try:
-            chunks = transport(artifact.url)
-            with out:
-                for chunk in chunks:
-                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
-                        raise ModelSetupError(f"transport returned {type(chunk).__name__}")
-                    received += len(chunk)
-                    if received > artifact.size_bytes:
-                        raise ModelSetupError(
-                            f"{artifact.path}: more than the expected {artifact.size_bytes} bytes"
-                        )
-                    digest.update(chunk)
-                    out.write(chunk)
-                out.flush()
-                os.fsync(out.fileno())
-        finally:
-            close = getattr(chunks, "close", None)
-            if callable(close):
-                close()
-        if received != artifact.size_bytes:
-            raise ModelSetupError(
-                f"{artifact.path}: received {received} bytes, expected {artifact.size_bytes}"
-            )
-        found = "sha256:" + digest.hexdigest()
-        if found != artifact.sha256:
-            raise ModelSetupError(
-                f"{artifact.path}: SHA-256 mismatch (got {found}, expected {artifact.sha256})"
-            )
-        if _inspect(root, artifact)[1] is None:
-            temp.unlink()  # Never overwrite a verified file that is already in place.
-        else:
-            os.chmod(temp, 0o644)
-            os.replace(temp, target)
-        info = os.stat(target)
-        _remember(target.resolve(), info, artifact.sha256)
-        return target
-    except BaseException as exc:
-        out.close()
-        with contextlib.suppress(OSError):
-            temp.unlink()
-        if isinstance(exc, ModelSetupError) or not isinstance(exc, Exception):
+            check_paths()
+            fd, temp = _new_temp(staging_fd, "download-", ".part")
+            try:
+                received = 0
+                chunks = transport(artifact.url)
+                with os.fdopen(os.dup(fd), "wb") as out:
+                    try:
+                        for chunk in chunks:
+                            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                                raise ModelSetupError(f"transport returned {type(chunk).__name__}")
+                            view = memoryview(chunk)
+                            received += view.nbytes
+                            if received > artifact.size_bytes:
+                                raise ModelSetupError(
+                                    f"{artifact.path}: more than the expected {artifact.size_bytes} bytes"
+                                )
+                            check_paths()
+                            out.write(view if view.c_contiguous else view.tobytes())
+                    finally:
+                        close = getattr(chunks, "close", None)
+                        if callable(close):
+                            close()
+                    out.flush()
+                if received != artifact.size_bytes:
+                    raise ModelSetupError(
+                        f"{artifact.path}: received {received} bytes, expected {artifact.size_bytes}"
+                    )
+                os.fchmod(fd, 0o644)
+                info = _read_verified(fd, root / _STAGING / temp, artifact, cached=False)
+                os.fsync(fd)
+                check_paths()
+                if _inspect(root, artifact)[1] is not None:
+                    check_paths()
+                    _check_entry(staging_fd, temp, info)
+                    os.replace(temp, parts[-1], src_dir_fd=staging_fd, dst_dir_fd=parent_fd)
+                    try:
+                        os.fsync(parent_fd)
+                        os.fsync(staging_fd)
+                        # Rename can update ctime. Verify that the published inode
+                        # is still ours before remembering the new fingerprint.
+                        published = os.fstat(fd)
+                        if (published.st_size, published.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                            raise OSError("staged model changed during publication")
+                        _check_entry(parent_fd, parts[-1], published)
+                        check_paths()
+                    except BaseException as exc:
+                        try:
+                            _discard_temp(parent_fd, parts[-1], fd)
+                            os.fsync(parent_fd)
+                        except OSError as cleanup:
+                            exc.add_note(f"could not undo model publication: {cleanup}")
+                        raise
+                    _remember(target, published, artifact.sha256)
+                else:
+                    check_paths()
+                return VerifiedArtifact(artifact=artifact, local_path=target)
+            finally:
+                try:
+                    _discard_temp(staging_fd, temp, fd)
+                finally:
+                    os.close(fd)
+    except Exception as exc:
+        if isinstance(exc, ModelSetupError):
             raise
-        raise ModelSetupError(f"downloading {artifact.path} failed: {exc}") from exc
+        raise ModelSetupError(
+            f"downloading {artifact.path} failed (refusing unsafe paths outside the store): {exc}"
+        ) from exc
 
 
 def download_models(
@@ -788,7 +1021,7 @@ def download_models(
     """Transfer exactly the consented plan into its store; return its verified files."""
     if not plan.files:
         return ()
-    if not consent.approved:
+    if consent.approved is not True:
         raise ModelSetupError("model download was not approved; nothing was downloaded")
     if consent.plan != plan:
         raise ModelSetupError("the consent is for a different download plan; confirm again")
@@ -796,35 +1029,58 @@ def download_models(
     root = store.root
     if store.mode == "predownloaded":
         raise ModelSetupError(f"{str(root)!r} is a read-only predownloaded model folder")
-    if store.mode == "app_data":
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise ModelSetupError(f"cannot create the model folder {str(root)!r}: {exc}") from exc
-    if not root.is_dir() or (store.mode == "developer_repo" and root.is_symlink()):
-        raise ModelSetupError(f"the model store {str(root)!r} is not a usable directory")
-    with _store_lock(root):
-        current = plan_downloads(store, plan.files, purpose=plan.purpose)
-        if current != plan:
-            raise ModelSetupError(
-                "the model files changed since the download was planned; plan and confirm again"
-            )
-        if store.mode == "developer_repo":
-            _reserve(root, plan)
-        staging = root / _STAGING
-        try:
-            staging.mkdir(exist_ok=True)
-        except OSError as exc:
-            raise ModelSetupError(f"cannot create {str(staging)!r}: {exc}") from exc
-        if staging.is_symlink() or not staging.is_dir():
-            raise ModelSetupError(f"{str(staging)!r} must be a real directory")
-        fetch = transport if transport is not None else _https_transport
-        return tuple(
-            VerifiedArtifact(
-                artifact=artifact, local_path=_transfer_one(root, staging, artifact, fetch),
-            )
-            for artifact in plan.files
-        )
+    if store.mode not in ("developer_repo", "app_data"):
+        raise ModelSetupError(f"invalid model store mode {store.mode!r}")
+    if not isinstance(root, Path) or not root.is_absolute() or ".." in root.parts:
+        raise ModelSetupError(f"invalid model store root {str(root)!r}")
+    try:
+        repo_models = Path(__file__).resolve().parent.parent / "models"
+        if store.mode == "app_data" and root.is_relative_to(repo_models):
+            raise ModelSetupError("hard stop: repository models require developer accounting")
+        if store.mode == "developer_repo" and (
+            store._dev_binding is None or store._dev_binding[0] != root
+        ):
+            raise ModelSetupError("hard stop: resolve the developer repository model store first")
+        # Recheck records at the write boundary, including copied Pydantic records.
+        for artifact in plan.files:
+            if not isinstance(artifact, Artifact):
+                raise ModelSetupError("the download plan contains an invalid artifact")
+            Artifact.model_validate(artifact.model_dump())
+            _model_path(artifact.path)
+            _check_download_url(artifact.url)
+        with _open_dir(root, create=store.mode == "app_data") as root_fd:
+            if store.mode == "developer_repo":
+                info = os.fstat(root_fd)
+                if store._dev_binding != (root, info.st_dev, info.st_ino):
+                    raise ModelSetupError("hard stop: the developer repository model directory changed")
+            with _store_lock(root, root_fd) as check_lock:
+                current = plan_downloads(store, plan.files, purpose=plan.purpose)
+                if current != plan:
+                    raise ModelSetupError(
+                        "the model files changed since the download was planned; plan and confirm again"
+                    )
+                check_lock()
+                if store.mode == "developer_repo":
+                    _reserve(root, root_fd, plan, check_lock)
+                staging_fd = _open_child(root_fd, _STAGING, create=True)
+                try:
+                    fetch = transport if transport is not None else _https_transport
+                    results = tuple(
+                        _transfer_one(root, root_fd, staging_fd, artifact, fetch, check_lock)
+                        for artifact in plan.files
+                    )
+                    check_lock()
+                    problems = [
+                        (file.artifact, problem) for file in results
+                        if (problem := _inspect(root, file.artifact, cached=True)[1]) is not None
+                    ]
+                    if problems:
+                        raise ModelSetupError(_report(store, problems))
+                    return results
+                finally:
+                    os.close(staging_fd)
+    except (OSError, ValueError) as exc:
+        raise ModelSetupError(f"cannot prepare model downloads in {str(root)!r}: {exc}") from exc
 
 
 # ------------------------------------------------------------- llama.cpp loader
@@ -886,12 +1142,17 @@ class LlamaCppHandle:
         if handler is not None:
             try:
                 handler._exit_stack.close()
-            except Exception as exc:
+                # 0.3.19 checks vision support before registering mtmd_free.
+                # Clean up a context left behind if that check failed.
+                if getattr(handler, "mtmd_ctx", None) is not None:
+                    handler._mtmd_cpp.mtmd_free(handler.mtmd_ctx)
+                    handler.mtmd_ctx = None
+            except BaseException as exc:
                 failures.append(exc)
         if llama is not None:
             try:
                 llama.close()
-            except Exception as exc:
+            except BaseException as exc:
                 failures.append(exc)
         if failures:
             raise ModelRuntimeError(
@@ -900,29 +1161,145 @@ class LlamaCppHandle:
 
 
 _LOG_LOCK = threading.Lock()
-_log_callback: Any = None  # Keep the ctypes callback alive while llama.cpp may call it.
+# A failed restoration leaves a native callback pointer whose Python callable
+# must outlive the process-wide hook, even after the failed load exits.
+_FAILED_LOG_CALLBACKS: list[Any] = []
 
 
-def _revalidate(file: VerifiedArtifact) -> None:
+def _single_gguf(fd: int, size: int, *names: str) -> bool:
+    """Reject native shard discovery, including GGUFs renamed after export."""
+    if any(re.search(r"-\d+-of-\d+\.gguf$", name, flags=re.IGNORECASE) for name in names):
+        raise ValueError("split GGUFs are not supported")
+    if os.pread(fd, 4, 0) != b"GGUF":
+        return False
+    offset = 4
+
+    def skip(count: int) -> None:
+        nonlocal offset
+        if count > size - offset:
+            raise ValueError("truncated GGUF metadata")
+        offset += count
+
+    def read(count: int) -> bytes:
+        at = offset
+        skip(count)
+        data = os.pread(fd, count, at)
+        if len(data) != count:
+            raise ValueError("truncated GGUF metadata")
+        return data
+
+    version = read(4)
+    endian = "<"
+    if version == b"\x00\x00\x00\x03":
+        endian = ">"
+    elif version not in (b"\x02\x00\x00\x00", b"\x03\x00\x00\x00"):
+        raise ValueError("unsupported GGUF version")
+
+    def integer(fmt: str, length: int) -> int:
+        return struct.unpack(endian + fmt, read(length))[0]
+
+    widths = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    skip(8)  # tensor count
+    for _ in range(integer("Q", 8)):
+        key_length = integer("Q", 8)
+        if not 0 < key_length <= 65535:
+            raise ValueError("invalid GGUF metadata key length")
+        key = read(key_length)
+        if b"\0" in key:
+            raise ValueError("invalid GGUF metadata key")
+        if key in (b"split.count", b"split.no", b"split.tensors.count"):
+            raise ValueError("split GGUFs are not supported")
+        dtype = integer("I", 4)
+        count = 1
+        if dtype == 9:
+            dtype, count = integer("I", 4), integer("Q", 8)
+        if dtype == 8:
+            for _ in range(count):
+                skip(integer("Q", 8))
+        elif dtype in widths:
+            skip(count * widths[dtype])
+        else:
+            raise ValueError(f"unknown GGUF metadata type {dtype}")
+    return True
+
+
+@contextlib.contextmanager
+def _revalidate(file: VerifiedArtifact) -> Iterator[tuple[Path, int, bool]]:
     path = file.local_path
     try:
-        info = os.stat(path)
-        real = path.resolve(strict=True)
-    except OSError as exc:
-        raise ModelRuntimeError(f"model file {str(path)!r} is unavailable: {exc}") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_size != file.artifact.size_bytes:
-        raise ModelRuntimeError(f"model file {str(path)!r} changed size; run model setup again")
-    with _FINGERPRINT_LOCK:
-        cached = _FINGERPRINTS.get(str(real))
-    if cached == (_fingerprint(info), file.artifact.sha256):
-        return
-    try:
-        digest = _sha256_file(real)
-    except OSError as exc:
-        raise ModelRuntimeError(f"cannot read model file {str(path)!r}: {exc}") from exc
-    if digest != file.artifact.sha256:
-        raise ModelRuntimeError(f"model file {str(path)!r} failed SHA-256 verification")
+        parts = tuple(_model_path(file.artifact.path).split("/"))
+        root = path.parents[len(parts) - 1] if path.parts[-len(parts):] == parts else path.parent
+        with _open_artifact(root, path) as (real, fd):
+            info = _read_verified(fd, real, file.artifact, cached=True)
+            gguf = _single_gguf(fd, info.st_size, path.name, real.name)
+            yield real, fd, gguf
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ModelRuntimeError(f"model file {str(path)!r} failed verification: {exc}") from exc
     _remember(real, info, file.artifact.sha256)
+
+
+def _cuda_index(gpu_uuid: str) -> int:
+    """Resolve the selected NVML UUID in CUDA's own effective ordinal space."""
+    try:
+        cuda = ctypes.CDLL("libcuda.so.1")
+
+        def check(operation: str, *args: Any) -> None:
+            if (status := getattr(cuda, operation)(*args)) != 0:
+                raise OSError(f"{operation} failed with CUDA status {status}")
+
+        check("cuInit", 0)
+        count = ctypes.c_int()
+        check("cuDeviceGetCount", ctypes.byref(count))
+        for index in range(count.value):
+            device = ctypes.c_int()
+            identity = (ctypes.c_ubyte * 16)()
+            check("cuDeviceGet", ctypes.byref(device), index)
+            check("cuDeviceGetUuid_v2", ctypes.byref(identity), device)
+            if f"GPU-{uuid.UUID(bytes=bytes(identity))}".casefold() == gpu_uuid.casefold():
+                return index
+    except (AttributeError, OSError) as exc:
+        raise ModelRuntimeError(f"cannot establish CUDA identity for {gpu_uuid!r}: {exc}") from exc
+    raise ModelRuntimeError(f"NVIDIA device {gpu_uuid!r} is not visible to CUDA")
+
+
+def _placement_problem(model_log: str, vision_log: str, index: int, *, native: bool) -> str | None:
+    requested = f"CUDA{index}"
+    layers = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", model_log)
+    if not layers or any(done != total or total == "0" for done, total in layers):
+        return f"llama.cpp did not report full GPU offload ({layers or 'no report'})"
+    # The standard text contains explicit backend names for allocations; an
+    # N/N layer summary alone does not prove weights, cache or compute placement.
+    cache_reported = False
+    for category in ("model", "KV", "RS", "compute"):
+        backends = re.findall(
+            rf"^.*?:\s*(\S+)\s+{category} buffer size\s*=\s*(\d+(?:\.\d+)?) MiB",
+            model_log, flags=re.MULTILINE,
+        )
+        active = {name for name, size in backends if float(size) > 0}
+        allowed = {requested, "CUDA_Host"} if category == "compute" else {requested}
+        if active - allowed:
+            return f"{category} buffers not on {requested}: {sorted(active - allowed)!r}"
+        # RS is present only for recurrent models. KV may likewise be replaced
+        # by recurrent state; check whichever cache buffers the model reports.
+        if native and category in ("model", "compute") and requested not in active:
+            return f"no {requested} {category} buffer placement evidence"
+        if category in ("KV", "RS") and requested in active:
+            cache_reported = True
+    if native and not cache_reported:
+        return f"no {requested} KV/state buffer placement evidence"
+    devices = re.findall(r"using device (CUDA\d+)\b", model_log)
+    if any(device != requested for device in devices):
+        return f"llama.cpp selected a device other than {requested}: {devices!r}"
+    fallbacks = re.findall(
+        r"assigned to device (\S+) but .* assigned to device ([\w_]+)", model_log,
+    )
+    if any(wanted != actual or actual != requested for wanted, actual in fallbacks):
+        return "GPU operations were assigned to a different backend"
+    if vision_log:
+        backends = re.findall(r"CLIP using (\S+) backend", vision_log)
+        if not backends or any(name != requested for name in backends):
+            return f"the vision projector is not on {requested} ({backends or 'no report'})"
+    return None
 
 
 def _device_index(gpu_uuid: str, profile: Profile, settings: LlamaProfileSettings) -> int:
@@ -948,8 +1325,8 @@ def _device_index(gpu_uuid: str, profile: Profile, settings: LlamaProfileSetting
     if target is None:
         raise ModelRuntimeError(f"NVIDIA device {gpu_uuid!r} is not visible; probe again")
     index, free, capability = target
-    if count > 1 and (
-        os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID" or "CUDA_VISIBLE_DEVICES" in os.environ
+    if "CUDA_VISIBLE_DEVICES" in os.environ or (
+        count > 1 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"
     ):
         raise ModelRuntimeError(
             "several NVIDIA devices are visible: set CUDA_DEVICE_ORDER=PCI_BUS_ID and unset "
@@ -970,6 +1347,57 @@ def _device_index(gpu_uuid: str, profile: Profile, settings: LlamaProfileSetting
             f"host has {total_ram}"
         )
     return index
+
+
+class _TensorBufferOverride(ctypes.Structure):
+    _fields_ = [("pattern", ctypes.c_char_p), ("buft", ctypes.c_void_p)]
+
+
+@contextlib.contextmanager
+def _offload_token_embedding(bindings: Any, index: int) -> Iterator[None]:
+    """Set one 0.3.19-only C parameter omitted by the high-level constructor.
+
+    Caller holds _LOG_LOCK. Other threads calling the library during this scope
+    still get unmodified defaults. The initializer sets the parameters only after
+    its usual backend initialization, so querying the registered CUDA device here
+    neither forces CUDA initialization early nor selects a host buffer type.
+    """
+    defaults = bindings.llama_model_default_params
+    owner = threading.get_ident()
+    installed = False
+
+    def with_override() -> Any:
+        nonlocal installed
+        params = defaults()
+        if installed or threading.get_ident() != owner:
+            return params
+        lib = bindings._lib
+        device_by_name = lib.ggml_backend_dev_by_name
+        device_by_name.argtypes, device_by_name.restype = [ctypes.c_char_p], ctypes.c_void_p
+        buffer_type = lib.ggml_backend_dev_buffer_type
+        buffer_type.argtypes, buffer_type.restype = [ctypes.c_void_p], ctypes.c_void_p
+        buffer_name = lib.ggml_backend_buft_name
+        buffer_name.argtypes, buffer_name.restype = [ctypes.c_void_p], ctypes.c_char_p
+        name = f"CUDA{index}".encode("ascii")
+        device = device_by_name(name)
+        buft = buffer_type(device) if device else None
+        if not buft or buffer_name(buft) != name or params.tensor_buft_overrides:
+            raise ModelRuntimeError(f"cannot set exclusive token embedding placement on {name.decode()}")
+        overrides = (_TensorBufferOverride * 2)()
+        overrides[0] = _TensorBufferOverride(rb"^token_embd\.weight$", buft)
+        params.tensor_buft_overrides = ctypes.cast(overrides, ctypes.c_void_p)
+        # Keep the sentinel-terminated array alive with the params owner.
+        params._archivist_tensor_buffer_overrides = overrides
+        installed = True
+        return params
+
+    bindings.llama_model_default_params = with_override
+    try:
+        yield
+        if not installed:
+            raise ModelRuntimeError("the pinned llama.cpp build did not use the token embedding override")
+    finally:
+        bindings.llama_model_default_params = defaults
 
 
 class LlamaCppBackend:
@@ -1001,97 +1429,153 @@ class LlamaCppBackend:
             raise ModelRuntimeError(
                 f"files {paths!r} do not match profile {profile.id!r} and its settings"
             )
-        for file in files:
-            _revalidate(file)
-        local = {file.artifact.path: str(file.local_path) for file in files}
-
+        handle: LlamaCppHandle | None = None
         try:
-            from archivist._cuda import preload_cuda12
+            with contextlib.ExitStack() as checked:
+                opened = {
+                    file.artifact.path: checked.enter_context(_revalidate(file)) for file in files
+                }
+                from archivist._cuda import preload_cuda12
 
-            preload_cuda12()
-            import llama_cpp
-            import llama_cpp._logger
-        except Exception as exc:
-            raise ModelRuntimeError(f"the llama.cpp CUDA backend cannot start: {exc}") from exc
-        if not llama_cpp.llama_supports_gpu_offload():
-            raise ModelRuntimeError("this llama-cpp-python build cannot offload to an NVIDIA GPU")
-        index = _device_index(gpu_uuid, profile, settings)
-        roles = tuple(item.role for item in profile.roles)
-        return self._load(llama_cpp, profile.id, roles, settings, local, index)
+                preload_cuda12()
+                import llama_cpp
+                import llama_cpp._logger
+
+                if not llama_cpp.llama_supports_gpu_offload():
+                    raise ModelRuntimeError("this llama-cpp-python build cannot offload to an NVIDIA GPU")
+                index = _device_index(gpu_uuid, profile, settings)
+                # Synthetic bindings in unit tests have no C library and accept
+                # synthetic files. The native wheel must satisfy all placement
+                # checks and open the exact verified descriptors, not aliases.
+                bindings = getattr(llama_cpp, "llama_cpp", None)
+                native = isinstance(getattr(bindings, "_lib", None), ctypes.CDLL)
+                if native:
+                    index = _cuda_index(gpu_uuid)
+                local = {}
+                for name, (real, fd, gguf) in opened.items():
+                    if native:
+                        if not gguf:
+                            raise ModelRuntimeError(f"{name!r} is not a supported single GGUF")
+                        pinned = f"/proc/self/fd/{fd}"
+                        if not os.path.samestat(os.stat(pinned), os.fstat(fd)):
+                            raise ModelRuntimeError(f"cannot pin verified GGUF {name!r}")
+                        local[name] = pinned
+                    else:
+                        local[name] = str(real)
+                roles = tuple(item.role for item in profile.roles)
+                handle = self._load(llama_cpp, profile.id, roles, settings, local, index, native=native)
+            return handle
+        except BaseException as exc:
+            if handle is not None:  # A verified path changed during the native load.
+                _failed_load_cleanup(handle, exc)
+            if not isinstance(exc, Exception) or isinstance(exc, ModelRuntimeError):
+                raise
+            raise ModelRuntimeError(f"the llama.cpp CUDA backend cannot load {profile.id!r}: {exc}") from exc
 
     @staticmethod
     def _load(
         llama_cpp: Any, profile_id: str, roles: tuple[Role, ...],
-        settings: LlamaProfileSettings, local: dict[str, str], index: int,
+        settings: LlamaProfileSettings, local: dict[str, str], index: int, *, native: bool,
     ) -> LlamaCppHandle:
-        global _log_callback
-        log: list[str] = []
+        model_log: list[str] = []
+        vision_log: list[str] = []
         llama = handler = None
+        primary: BaseException | None = None
+        restore_failures: list[BaseException] = []
+        active = True
         with _LOG_LOCK:
+            hooks: list[tuple[Any, Any]] = []
 
-            @llama_cpp.llama_log_callback
-            def capture(level: int, text: bytes, user_data: Any) -> None:
-                log.append(text.decode("utf-8", "replace") if text else "")
+            def capture(setter: Any, log: list[str]) -> None:
+                @llama_cpp.llama_log_callback
+                def callback(level: int, text: bytes, user_data: Any) -> None:
+                    if active and text:
+                        log.append(text.decode("utf-8", "replace"))
 
-            _log_callback = capture
-            llama_cpp.llama_log_set(capture, ctypes.c_void_p(0))
+                hooks.append((setter, callback))
+                setter(callback, None)
+
             try:
+                capture(llama_cpp.llama_log_set, model_log)
                 if settings.chat_handler is not None:
                     from llama_cpp import llama_chat_format
 
+                    try:
+                        mtmd = importlib.import_module("llama_cpp.mtmd_cpp")
+                    except ModuleNotFoundError:
+                        if native:
+                            raise
+                    else:
+                        capture(mtmd.mtmd_log_set, vision_log)
+                        helper = getattr(mtmd, "mtmd_helper_log_set", None)
+                        if helper is not None:
+                            capture(helper, vision_log)
                     factory = getattr(llama_chat_format, settings.chat_handler, None)
                     if not (isinstance(factory, type)
                             and issubclass(factory, llama_chat_format.Llava15ChatHandler)):
-                        raise ModelRuntimeError(
-                            f"unknown vision chat handler {settings.chat_handler!r}"
-                        )
+                        raise ModelRuntimeError(f"unknown vision chat handler {settings.chat_handler!r}")
                     assert settings.projector_path is not None
                     handler = factory(clip_model_path=local[settings.projector_path], verbose=False)
-                options: dict[str, Any] = {}
+                options: dict[str, Any] = {
+                    "model_path": local[settings.model_path], "n_gpu_layers": -1,
+                    "split_mode": llama_cpp.LLAMA_SPLIT_MODE_NONE, "main_gpu": index,
+                    "n_ctx": settings.n_ctx, "n_batch": settings.n_batch, "n_ubatch": settings.n_ubatch,
+                    "embedding": settings.embedding, "flash_attn": settings.flash_attn,
+                    "chat_format": settings.chat_format, "chat_handler": handler, "verbose": False,
+                }
                 if settings.pooling_type is not None:
                     options["pooling_type"] = settings.pooling_type
-                llama = llama_cpp.Llama(
-                    model_path=local[settings.model_path],
-                    n_gpu_layers=-1,
-                    split_mode=llama_cpp.LLAMA_SPLIT_MODE_NONE,
-                    main_gpu=index,
-                    n_ctx=settings.n_ctx,
-                    n_batch=settings.n_batch,
-                    n_ubatch=settings.n_ubatch,
-                    embedding=settings.embedding,
-                    flash_attn=settings.flash_attn,
-                    chat_format=settings.chat_format,
-                    chat_handler=handler,
-                    verbose=False,
-                    **options,
-                )
+                if native:
+                    # Retain the partly initialized instance on constructor
+                    # failure so native cleanup isn't left to __del__.
+                    llama = llama_cpp.Llama.__new__(llama_cpp.Llama)
+                    options.update(offload_kqv=True, op_offload=True)
+                    if getattr(llama_cpp, "__version__", None) == "0.3.19":
+                        with _offload_token_embedding(llama_cpp.llama_cpp, index):
+                            llama_cpp.Llama.__init__(llama, **options)
+                    else:
+                        llama_cpp.Llama.__init__(llama, **options)
+                else:
+                    llama = llama_cpp.Llama(**options)
                 if handler is not None:
-                    handler._init_mtmd_context(llama)  # Load the projector now, not lazily.
-            except Exception as exc:
-                with contextlib.suppress(Exception):
-                    LlamaCppHandle(profile_id, roles, llama, handler).close()
-                tail = " | ".join(line.strip() for line in "".join(log).splitlines()[-5:])
-                if isinstance(exc, ModelRuntimeError):
-                    raise
-                raise ModelRuntimeError(
-                    f"llama.cpp could not load {profile_id!r} fully on GPU {index} "
-                    f"(no CPU fallback; out of GPU memory?): {exc}; log: {tail}"
-                ) from exc
+                    handler._init_mtmd_context(llama)  # Never defer projector load to the first request.
+                text = "".join(model_log)
+                vision = "".join(vision_log) if native or vision_log else text
+                if handler is not None and not vision:
+                    vision = "\n"  # A requested projector must emit a placement report.
+                problem = _placement_problem(text, vision if handler is not None else "",
+                                             index, native=native)
+                if problem is not None:
+                    raise ModelRuntimeError(f"{profile_id!r}: {problem}; refusing a CPU split")
+            except BaseException as exc:
+                primary = exc
             finally:
-                llama_cpp.llama_log_set(llama_cpp._logger.llama_log_callback, ctypes.c_void_p(0))
+                active = False
+                for setter, callback in reversed(hooks):
+                    try:
+                        setter(llama_cpp._logger.llama_log_callback, None)
+                    except BaseException as exc:
+                        _FAILED_LOG_CALLBACKS.append(callback)
+                        restore_failures.append(exc)
 
         handle = LlamaCppHandle(profile_id, roles, llama, handler)
-        text = "".join(log)
-        offloaded = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", text)
-        problem = None
-        if not offloaded or any(done != total or total == "0" for done, total in offloaded):
-            problem = f"llama.cpp did not report full GPU offload ({offloaded or 'no report'})"
-        elif handler is not None:
-            backends = re.findall(r"CLIP using (\S+) backend", text)
-            if not backends or any(name != f"CUDA{index}" for name in backends):
-                problem = f"the vision projector is not on CUDA{index} ({backends or 'no report'})"
-        if problem is not None:
-            with contextlib.suppress(ModelRuntimeError):
-                handle.close()
-            raise ModelRuntimeError(f"{profile_id!r}: {problem}; refusing a CPU split")
-        return handle
+        if primary is None and not restore_failures:
+            return handle
+        detail = primary if primary is not None else restore_failures[0]
+        _failed_load_cleanup(handle, detail, restore_failures)
+        if isinstance(detail, ModelRuntimeError) or not isinstance(detail, Exception):
+            raise detail
+        tail = " | ".join(line.strip() for line in "".join(model_log + vision_log).splitlines()[-5:])
+        raise ModelRuntimeError(
+            f"llama.cpp could not load {profile_id!r} fully on GPU {index} "
+            f"(no CPU fallback; out of GPU memory?): {detail}; log: {tail}"
+        ) from detail
+
+
+def _failed_load_cleanup(
+    handle: LlamaCppHandle, primary: BaseException, previous: Iterable[BaseException] = (),
+) -> None:
+    failures = [*previous, *_close_all((handle,))]
+    if failures:
+        descriptions = "; ".join(str(exc) for exc in failures)
+        raise _FatalCleanupError(f"{primary}; cleanup after failed load failed: {descriptions}") from primary
