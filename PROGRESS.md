@@ -20,8 +20,8 @@ Updated by the lead agent after each module passes.
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
 | CLI and engine | written (fake components), 35 unit tests pass; hidden tests + review pending | Claude | 1 | Real model wiring (runtime handles → role adapters) not yet specified; scan DPI awaits benchmark |
-| Integration tests | not started | | | after search, answer, verify |
-| Evaluation set | not started | | | book candidates in docs/research/models.md |
+| Integration tests | offline contract and black-box tests in progress | subagent | 1 | Real-model runs tracked separately |
+| Evaluation set | verified 25-chapter text snapshot; labels in progress | subagents | 1 | D85 texts and media provenance in `tests/fixtures/evaluation/README.md` |
 
 Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
@@ -30,7 +30,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 - Open: faster-whisper imports onnxruntime, which writes a telemetry device ID and DB under `~/.cache/Microsoft/DeveloperTools/.onnxruntime` on import. Fix in the audio follow-up (Index already avoids it).
 
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
-- The official llama-cpp-python 0.3.19 cu124 wheel fails to import here: `libcudart.so.12` and `libcublas.so.12` are absent; the system supplies CUDA 13. CTranslate2 detects CUDA, but model inference and actual memory fit are not yet measured. The installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
+- The system supplies CUDA 13; the official llama-cpp-python 0.3.19 cu124 wheel uses the CUDA 12 runtime and cuBLAS from the owner-approved NVIDIA pip packages (S-36). GPU offload capability was detected; actual inference and memory fit are not yet measured. CTranslate2 detects CUDA, and the installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
 - The home directory is read-only to agents: Cargo, uv, interpreter and scratch paths stay inside the repository (`target/cargo-home`, `.uv-cache`, `.python`, `tests/tmp`).
 
 ## Queued fixes
@@ -151,6 +151,7 @@ Also in effect: nvidia-ml-py and psutil (D74), PyAV (D81), PyYAML (D94), Pillow 
 ## Answer log
 - 2026-12-08 14:54: owner accepted all defaults for Q-CAT-1–6, Q-AUD-1–5, Q-PDF-1–3, Q-IMG-1–2, Q-ENT-1–6, Q-WRT-0–9 → recorded as D72–D103. Unblocked catalog/probe, audio, image, extraction, Summarizer and writers.
 - 2026-12-08 19:05: owner resumed the autonomous goal and switched all new subagent roles to Codex; the missing Codex-side GPU check passed.
+- Owner resolved S-36: keep the NVIDIA CUDA 12 pip runtime and cuBLAS dependencies for the official cu124 wheel; continue the build. This supersedes S-32's environment workaround.
 
 ## Owner sweep (autonomous mode — defaults are in effect now; answer any time)
 
