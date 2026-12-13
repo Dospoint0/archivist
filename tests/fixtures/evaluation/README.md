@@ -96,7 +96,9 @@ the SHA-256 of the per-file SHA-256 listing (which includes relative paths):
 
 `questions.jsonl` has 40 questions per book: 28 single-source, 8 cross-chapter and 4 unanswerable. Expected facts have sources with verbatim quotes, for 89 source records. `entities.jsonl` has 192 chapter-scoped entity labels (120 Alice, 72 Fairnilee). Gold entity identities are hand-labelled; the input may wrap a name or emphasize it in Markdown. These fixtures do not report model accuracy. Offline checks in `tests/test_evaluation_data.py` enforce corpus counts, coverage and verbatim question evidence.
 
-## Media for future integration (not included)
+## Opt-in mixed-media vault
+
+Run `.venv/bin/python scripts/prepare_evaluation_media.py` from the repository root for offline text-layer PDFs, or add `--fetch-audio` to build the matching scratch vault with both verified recordings. By default the latter writes `tests/tmp/evaluation-media-mixed/`; the builder never overwrites an existing output and records `provenance.json` with hashes and source URLs. The mixed vault uses four media replacements and 21 unchanged Markdown copies. MP3s and generated PDFs are not committed.
 
 Both LibriVox catalog pages link to the matching eBook IDs above. Each section
 is a whole track. The endpoints responded to anonymous HEAD requests, and

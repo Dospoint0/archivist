@@ -20,7 +20,7 @@ Updated by the lead agent after each module passes.
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
 | CLI and engine | hidden 35/35; reviewed; sync, retry, and atomic index safety fixes | Claude, subagents | 3 | Real model assembly/explicit setup and D58 integration pending; scan DPI awaits benchmark |
-| Integration tests | offline contract and black-box tests in progress | subagent | 1 | Real-model runs tracked separately |
+| Integration tests | 3/3 with the opt-in verified LibriVox inputs | subagents | 2 | Real Engine/CLI/txtai/PDF/PyAV, injected models. Media builder preserves reference chapter bytes. |
 | Evaluation set | verified 25 chapters, 80 questions and 192 entity labels; real scoring pending | subagents | 2 | D85 texts, label checks, and media provenance in `tests/fixtures/evaluation/README.md` |
 
 Deferred (D66): a smaller model set for machines without a GPU. Not built now.
