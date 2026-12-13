@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from _engine_fakes import STORES, FakeAnswer, FakeModels, FakeVision, components, make_vault
 from archivist import catalog, cli
 from archivist.engine import NOT_FOUND_TEXT, Engine
+from archivist.runtime import DownloadPlan, ModelSetupError, ModelStore, VerifiedArtifact
 
 
 @pytest.fixture
@@ -178,3 +181,129 @@ def test_probe_error_exit_1(env, monkeypatch):
     monkeypatch.setattr(catalog, "probe_hardware", boom)
     result = run("probe")
     assert result.exit_code == 1 and "RAM probe failed" in result.stderr
+
+
+@pytest.fixture
+def setup_plan(tmp_path, monkeypatch):
+    from archivist import model_assembly
+
+    data = tmp_path / "data"
+    artifact = catalog.Artifact(
+        path="profiles/fake.gguf", size_bytes=17, sha256="sha256:" + "a" * 64,
+        url="https://huggingface.co/test/fixture/resolve/" + "1" * 40 + "/fake.gguf",
+    )
+    plan = DownloadPlan(
+        store=ModelStore(root=data / "models", mode="app_data"),
+        files=(artifact,), total_bytes=17, purpose="Install fixture models",
+    )
+    calls = []
+
+    def plan_setup(data_dir):
+        assert data_dir == data
+        return plan
+
+    def complete_setup(data_dir, displayed, consent=None):
+        calls.append((data_dir, displayed, consent))
+        typer.echo("Fake setup completion")
+        return (VerifiedArtifact(artifact=artifact, local_path=displayed.store.root / artifact.path),)
+
+    def no_vault():
+        pytest.fail("setup should not create a vault engine")
+
+    monkeypatch.setattr(cli, "app_data_dir", lambda: data)
+    monkeypatch.setattr(cli, "make_engine", no_vault)
+    monkeypatch.setattr(model_assembly, "plan_setup", plan_setup)
+    monkeypatch.setattr(model_assembly, "complete_setup", complete_setup)
+    monkeypatch.setattr(typer, "get_text_stream", lambda name: SimpleNamespace(isatty=lambda: False))
+    return model_assembly, data, plan, calls
+
+
+def test_setup_noninteractive_displays_plan_but_requires_yes(setup_plan):
+    _, _, plan, calls = setup_plan
+    result = run("setup")
+    assert result.exit_code == 1, result.output
+    assert plan.files[0].path in result.stdout and "Total download: 17 bytes" in result.stdout
+    assert 'Run "archivist setup --yes"' in result.stderr
+    assert calls == []
+
+
+def test_setup_yes_approves_only_the_exact_displayed_plan(setup_plan):
+    _, data, plan, calls = setup_plan
+    result = run("setup", "--yes")
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    target, displayed, consent = calls[0]
+    assert target == data and displayed is plan and consent.plan == plan and consent.approved
+    before, _, after = result.stdout.partition("Fake setup completion")
+    artifact = plan.files[0]
+    for field in (str(plan.store.root), artifact.path, artifact.url, artifact.sha256, "17 bytes"):
+        assert field in before, result.output
+    assert "Verified 1 model file(s)." in after
+
+
+@pytest.mark.parametrize(("input", "expected"), [("y\n", 0), ("n\n", 1), ("", 1)])
+def test_setup_interactive_requires_confirmation(setup_plan, monkeypatch, input, expected):
+    _, _, plan, calls = setup_plan
+    monkeypatch.setattr(typer, "get_text_stream", lambda name: SimpleNamespace(isatty=lambda: True))
+    result = run("setup", input=input)
+    assert result.exit_code == expected, result.output
+    assert result.output.index("Total download: 17 bytes") < result.output.index("Download exactly")
+    if expected:
+        assert not calls and "no files downloaded" in result.stderr
+    else:
+        assert len(calls) == 1 and calls[0][2].plan == plan
+
+
+def test_setup_verifies_predownloaded_override_without_consent(setup_plan, monkeypatch):
+    assembly, data, plan, calls = setup_plan
+    offline = DownloadPlan(
+        store=ModelStore(root=data / "offline", mode="predownloaded"), files=(),
+        total_bytes=0, purpose=plan.purpose,
+    )
+    monkeypatch.setattr(assembly, "plan_setup", lambda data_dir: offline)
+    result = run("setup")
+    assert result.exit_code == 0, result.output
+    assert "read-only ARCHIVIST_MODELS_DIR" in result.stdout and "Total download: 0 bytes" in result.stdout
+    assert calls == [(data, offline, None)]
+
+
+def test_setup_reports_broken_override_without_downloading(setup_plan, monkeypatch):
+    assembly, _, _, calls = setup_plan
+
+    def broken(data_dir):
+        raise ModelSetupError("fake.gguf SHA-256 mismatch in read-only override")
+
+    monkeypatch.setattr(assembly, "plan_setup", broken)
+    result = run("setup", "--yes")
+    assert result.exit_code == 1 and "read-only override" in result.stderr
+    assert not calls and result.stdout == ""
+
+
+def test_normal_commands_use_the_lazy_release_delegate_but_never_setup(tmp_path, monkeypatch):
+    from archivist import model_assembly
+
+    root = tmp_path / "vault"
+    data = tmp_path / "data"
+    root.mkdir()
+    (root / "note.md").write_text("The golden lantern stands by the window.")
+    assembled = []
+
+    def assemble(data_dir):
+        assembled.append(data_dir)
+        return components()
+
+    def no_setup(*args, **kwargs):
+        pytest.fail("normal commands must not plan or perform downloads")
+
+    monkeypatch.setattr(cli, "app_data_dir", lambda: data)
+    monkeypatch.setattr(model_assembly, "default_components", assemble)
+    monkeypatch.setattr(model_assembly, "plan_setup", no_setup)
+    monkeypatch.setattr(model_assembly, "complete_setup", no_setup)
+    assert run("--help").exit_code == 0
+    assert run("status", root).exit_code == 3
+    assert run("ask", root, "Where is the lantern?").exit_code == 0
+    assert not assembled
+    assert run("sync", root).exit_code == 0
+    assert assembled == [data]
+    assert run("ask", root, "Where is the lantern?").exit_code == 0
+    assert assembled == [data, data]

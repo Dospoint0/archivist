@@ -184,30 +184,11 @@ class Components:
             raise ValueError(f"scan_dpi must be a positive int, got {self.scan_dpi!r}")
 
 
-def _runtime_error(message: str) -> ArchivistError:
-    try:
-        from archivist.runtime import ModelRuntimeError
-    except ImportError:  # runtime module not available yet
-        return ArchivistError(message)
-    return ModelRuntimeError(message)
-
-
 def default_components(data_dir: Path | None = None) -> Components:
-    """Real wiring from the catalog selection; fails closed when nothing is proven."""
-    from archivist.catalog import load_catalog, probe_hardware, select_models
+    """Assemble verified local models on demand; never set up or download here."""
+    from archivist.model_assembly import default_components as assemble
 
-    result = select_models(load_catalog(), probe_hardware())
-    if result.selection is None:
-        details = "; ".join(f"{i.code}: {i.detail}" for i in result.issues) or "no selection"
-        raise _runtime_error(
-            f"No proven model selection for this machine ({details}). "
-            'Run "archivist probe" for details.'
-        )
-    raise _runtime_error(
-        "Model selection found, but adapters from llama.cpp runtime handles to the "
-        "speech/vision/extraction/summarizer/embedding/reranker/answer interfaces are "
-        "not available yet."
-    )
+    return assemble(data_dir)
 
 
 def _is_runtime_failure(exc: BaseException) -> bool:

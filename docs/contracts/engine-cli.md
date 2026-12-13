@@ -89,7 +89,7 @@ The built-in txtai seam supplies both marker and atomic rebuild functions. A mar
 
 Each context is one D41 batch: the engine enters `speech`, `vision`, `extraction`, `summarizer`, `embedding` one at a time, in that order, and only when that batch has work. A fake `ModelSet` can record the order of borrows, and fake models return canned JSON / vectors / scores, so full sync and ask flows run without models. `open_index` may be the real txtai `open_index` with a fake embedding profile, or a fake store.
 
-`default_components(data_dir)` (real wiring, lazy): probes hardware, loads the catalog and calls `select_models`; with no selection it raises `ModelRuntimeError` listing the selection issues (the shipped catalog has no proven selections yet). Role adapters that turn `archivist.runtime` llama.cpp handles into the `ModelSet` protocols are not specified by any contract yet, so with a selection it also raises `ModelRuntimeError` naming that gap.
+`default_components(data_dir)` lazily delegates to `archivist.model_assembly.default_components`: probe hardware, select only a complete proven catalog workload, validate bound profiles/builds and verified local artifacts, then create `RuntimeModelSet` with the selected adapters. No automatic downloads, no partial role readiness. The shipped catalog still has no proven release selection and reports that clearly. Explicit `archivist setup [--yes]` needs no vault. It displays exactly the paths, URLs, sizes and hashes in the installation plan, requires a TTY confirmation or explicit `--yes` for transfer, and only verifies the `ARCHIVIST_MODELS_DIR` override. Status, sync, ask and chat never silently trigger that transfer.
 
 ### Engine behaviour notes
 
