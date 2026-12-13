@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import http.client
 import importlib
 import os
 import re
@@ -74,6 +75,8 @@ _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLO
 _LEDGER_HEADER = "| File | Source | Size (bytes) | Purpose |"
 _LEDGER_RULE = "| --- | --- | --- | --- |"
 _CHUNK = 1 << 20
+_HTTPS_RETRIES = 3
+_DOWNLOAD_HEADERS = {"User-Agent": "archivist-model-setup", "Accept-Encoding": "identity"}
 
 
 class ModelSetupError(ArchivistError):
@@ -906,12 +909,39 @@ class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         _check_download_url(newurl)
-        # Create a fresh request. No incoming request headers are inherited.
-        return urllib.request.Request(newurl, headers={"User-Agent": "archivist-model-setup"})
+        # A fresh request carries only our fixed headers and the byte range
+        # generated for this retry, never cookies, auth, or other headers.
+        download_headers = dict(_DOWNLOAD_HEADERS)
+        if byte_range := req.get_header("Range"):
+            if re.fullmatch(r"bytes=[1-9][0-9]*-", byte_range) is None:
+                raise ModelSetupError("invalid model download range request")
+            download_headers["Range"] = byte_range
+        return urllib.request.Request(newurl, headers=download_headers)
 
 
-def _https_transport(url: str) -> Iterator[bytes]:
-    """Stream from Hugging Face without proxy or authentication configuration."""
+def _check_response_range(response: Any, offset: int, size: int | None) -> None:
+    def values(header: str) -> list[str]:
+        return [value.strip(" \t") for value in response.headers.get_all(header, [])]
+
+    if offset:
+        if response.status != 206:
+            raise ModelSetupError(f"server did not honor the model download range at byte {offset}")
+        assert size is not None
+        expected_range = f"bytes {offset}-{size - 1}/{size}"
+        if values("Content-Range") != [expected_range]:
+            raise ModelSetupError(f"invalid Content-Range for model download at byte {offset}")
+    elif response.status != 200 or values("Content-Range"):
+        raise ModelSetupError(f"expected a full model response (HTTP {response.status})")
+    content_length = values("Content-Length")
+    if size is not None and content_length and content_length != [str(size - offset)]:
+        raise ModelSetupError(f"unexpected Content-Length for model download at byte {offset}")
+    encoding = values("Content-Encoding")
+    if encoding and [value.lower() for value in encoding] != ["identity"]:
+        raise ModelSetupError("the model server did not honor identity encoding")
+
+
+def _https_transport(url: str, *, size: int | None = None) -> Iterator[bytes]:
+    """Stream a pinned URL, resuming only explicit, exact byte ranges."""
     _check_download_url(url)
     import ssl
 
@@ -921,20 +951,47 @@ def _https_transport(url: str) -> Iterator[bytes]:
         urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context),
         _HttpsRedirects(),
     )
-    request = urllib.request.Request(url, headers={"User-Agent": "archivist-model-setup"})
-    try:
-        response = opener.open(request, timeout=60)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        raise ModelSetupError(f"model download failed with HTTP status {exc.code}") from exc
-    with response:
-        _check_download_url(response.geturl())
-        while chunk := response.read(_CHUNK):
-            yield chunk
+    offset = 0
+    transient = (TimeoutError, ConnectionError, http.client.IncompleteRead, ssl.SSLEOFError)
+    for attempt in range(_HTTPS_RETRIES + 1):
+        headers = dict(_DOWNLOAD_HEADERS)
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        # Always start from the immutable source URL, not a possibly expired
+        # signed CDN URL. The scope checks apply on every attempt and redirect.
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(request, timeout=60) as response:
+                _check_download_url(response.geturl())
+                _check_response_range(response, offset, size)
+                while True:
+                    limit = _CHUNK if size is None else min(_CHUNK, size - offset + 1)
+                    chunk = response.read(limit)
+                    if not chunk:
+                        if size is None or offset == size:
+                            break
+                        raise http.client.IncompleteRead(b"", size - offset)
+                    if size is not None and len(chunk) > size - offset:
+                        raise ModelSetupError(f"model response exceeds the expected {size} bytes")
+                    offset += len(chunk)
+                    yield chunk
+            return
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            # The original urllib exception may include a signed Location.
+            raise ModelSetupError(f"model download failed with HTTP status {exc.code}") from None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if (size is not None and offset < size and attempt < _HTTPS_RETRIES
+                    and isinstance(reason, transient)):
+                continue
+            raise ModelSetupError(
+                f"HTTPS model download failed at byte {offset} ({type(reason).__name__})"
+            ) from None
 
 
 def _transfer_one(
-    root: Path, root_fd: int, staging_fd: int, artifact: Artifact, transport: Transport,
+    root: Path, root_fd: int, staging_fd: int, artifact: Artifact, transport: Transport | None,
     check_lock: Callable[[], None],
 ) -> VerifiedArtifact:
     parts = tuple(artifact.path.split("/"))
@@ -950,7 +1007,8 @@ def _transfer_one(
             fd, temp = _new_temp(staging_fd, "download-", ".part")
             try:
                 received = 0
-                chunks = transport(artifact.url)
+                chunks = (_https_transport(artifact.url, size=artifact.size_bytes)
+                          if transport is None else transport(artifact.url))
                 with os.fdopen(os.dup(fd), "wb") as out:
                     try:
                         for chunk in chunks:
@@ -1064,9 +1122,8 @@ def download_models(
                     _reserve(root, root_fd, plan, check_lock)
                 staging_fd = _open_child(root_fd, _STAGING, create=True)
                 try:
-                    fetch = transport if transport is not None else _https_transport
                     results = tuple(
-                        _transfer_one(root, root_fd, staging_fd, artifact, fetch, check_lock)
+                        _transfer_one(root, root_fd, staging_fd, artifact, transport, check_lock)
                         for artifact in plan.files
                     )
                     check_lock()

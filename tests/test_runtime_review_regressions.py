@@ -6,9 +6,12 @@ import os
 import struct
 import sys
 import threading
+import traceback
+import urllib.error
 import urllib.request
 import uuid
 from array import array
+from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -251,6 +254,9 @@ def test_default_transport_has_scoped_redirects_and_no_ambient_proxy(
     monkeypatch.setenv("https_proxy", "https://unused-proxy.invalid")
 
     class Response:
+        status = 200
+        headers = Message()
+
         def geturl(self):
             return redirect
 
@@ -276,7 +282,9 @@ def test_default_transport_has_scoped_redirects_and_no_ambient_proxy(
             assert request.full_url == artifact.url
             follow = redirects.redirect_request(request, None, 302, "Found", {}, redirect)
             assert follow.full_url == redirect
-            assert follow.header_items() == [("User-agent", "archivist-model-setup")]
+            assert dict(follow.header_items()) == {
+                "User-agent": "archivist-model-setup", "Accept-encoding": "identity",
+            }
             return Response()
 
         return SimpleNamespace(open=open_fake)
@@ -303,6 +311,9 @@ def test_default_transport_does_not_drain_redirect_bodies(tmp_path, monkeypatch)
             events.append("closed redirect")
 
     class ArtifactBody:
+        status = 200
+        headers = Message()
+
         def __enter__(self):
             return self
 
@@ -337,6 +348,132 @@ def test_default_transport_does_not_drain_redirect_bodies(tmp_path, monkeypatch)
 
     monkeypatch.setattr(urllib.request, "build_opener", opener)
     assert download_models(plan, _consent(plan))[0].artifact == artifact
+
+
+class _FakeHTTPBody:
+    def __init__(self, url, status, chunks, headers=()):
+        self.url, self.status, self.chunks = url, status, iter(chunks)
+        self.headers = Message()
+        for name, value in headers:
+            self.headers[name] = value
+        self.reads = 0
+        self.closed = False
+
+    def geturl(self):
+        return self.url
+
+    def read(self, limit):
+        self.reads += 1
+        chunk = next(self.chunks, b"")
+        if isinstance(chunk, Exception):
+            raise chunk
+        assert 0 <= len(chunk) <= limit
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+
+@pytest.mark.parametrize("drop", [TimeoutError("timed out"), b""])
+def test_https_resumes_exact_offset_in_one_reserved_staging_file(tmp_path, monkeypatch, drop):
+    store = _dev_store(tmp_path)
+    artifact = _artifact("file.gguf", b"abcdefg")
+    plan = plan_downloads(store, (artifact,), purpose="download test")
+    cdn = "https://cas-bridge.xethub.hf.co/example?signed=fixture"
+    first = _FakeHTTPBody(cdn, 200, [b"abc", drop], [("Content-Length", "7")])
+    second = _FakeHTTPBody(cdn, 206, [b"defg"], [
+        ("Content-Range", "bytes 3-6/7"), ("Content-Length", "4"),
+    ])
+    stages, requests = [], []
+
+    def opener(*handlers):
+        redirects, = (handler for handler in handlers
+                      if isinstance(handler, urllib.request.HTTPRedirectHandler))
+
+        def open_fake(request, timeout):
+            # Each request begins at the pinned source; a fresh CDN URL may
+            # be selected by the redirect instead of reusing a signed URL.
+            assert request.full_url == artifact.url
+            requests.append(request.get_header("Range"))
+            request.add_header("Authorization", "fixture-not-forwarded")
+            request.add_header("Cookie", "fixture-not-forwarded")
+            followed = redirects.redirect_request(request, None, 307, "Redirect", {}, cdn)
+            expected = {"User-agent": "archivist-model-setup", "Accept-encoding": "identity"}
+            if len(requests) == 2:
+                expected["Range"] = "bytes=3-"
+            assert dict(followed.header_items()) == expected
+            stage, = (store.root / ".staging").iterdir()
+            stages.append((stage.name, stage.stat().st_ino))
+            ledger = (store.root / "DOWNLOADS.md").read_text()
+            assert ledger.count(artifact.url) == 1
+            if len(requests) == 2:
+                assert first.closed
+            return first if len(requests) == 1 else second
+
+        return SimpleNamespace(open=open_fake)
+
+    monkeypatch.setattr(urllib.request, "build_opener", opener)
+    result, = download_models(plan, _consent(plan))
+    assert result.local_path.read_bytes() == b"abcdefg"
+    assert requests == [None, "bytes=3-"]
+    assert stages[0] == stages[1] and second.closed
+    assert not list((store.root / ".staging").iterdir())
+
+
+@pytest.mark.parametrize("status,headers,message", [
+    (200, [], "did not honor.*range at byte 3"),
+    (206, [], "invalid Content-Range"),
+    (206, [("Content-Range", "bytes 2-6/7")], "invalid Content-Range"),
+    (206, [("Content-Range", "bytes 3-6/8")], "invalid Content-Range"),
+    (206, [("Content-Range", "bytes 3-5/7")], "invalid Content-Range"),
+    (206, [("Content-Range", "bytes 3-6/7")] * 2, "invalid Content-Range"),
+    (206, [("Content-Range", "bytes 3-6/7"), ("Content-Length", "5")], "unexpected Content-Length"),
+    (206, [("Content-Range", "bytes 3-6/7"), ("Content-Encoding", "gzip")], "identity encoding"),
+])
+def test_https_rejects_invalid_range_before_reading_response(
+    tmp_path, monkeypatch, status, headers, message,
+):
+    store = _empty_app_store(tmp_path)
+    artifact = _artifact("file.gguf", b"abcdefg")
+    plan = plan_downloads(store, (artifact,), purpose="setup")
+    first = _FakeHTTPBody(artifact.url, 200, [b"abc", ConnectionResetError()])
+    invalid = _FakeHTTPBody(artifact.url, status, [b"defg"], headers)
+    responses = iter((first, invalid))
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(
+        open=lambda request, timeout: next(responses),
+    ))
+    with pytest.raises(ModelSetupError, match=message):
+        download_models(plan, _consent(plan))
+    assert invalid.closed and invalid.reads == 0
+    assert not list((store.root / ".staging").iterdir())
+    assert not (store.root / artifact.path).exists()
+
+
+def test_https_retry_budget_exhaustion_does_not_report_signed_location(tmp_path, monkeypatch):
+    store = _empty_app_store(tmp_path)
+    artifact = _artifact("file.gguf", b"abcdefg")
+    plan = plan_downloads(store, (artifact,), purpose="setup")
+    cdn = "https://cas-bridge.xethub.hf.co/example?signed=fixture-not-for-logs"
+    ranges = []
+
+    def open_fake(request, timeout):
+        current_range = request.get_header("Range")
+        ranges.append(current_range)
+        err = urllib.error.URLError(TimeoutError(cdn))
+        if current_range is None:
+            return _FakeHTTPBody(cdn, 200, [b"abc", err])
+        raise err
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_fake))
+    with pytest.raises(ModelSetupError, match=r"HTTPS model download failed at byte 3 \(TimeoutError\)") as caught:
+        download_models(plan, _consent(plan))
+    assert ranges == [None, "bytes=3-", "bytes=3-", "bytes=3-"]
+    assert "fixture-not-for-logs" not in "".join(traceback.format_exception(caught.value))
+    assert not list((store.root / ".staging").iterdir())
+    assert not (store.root / artifact.path).exists()
 
 
 def test_ledger_and_publication_directories_are_synced_in_order(tmp_path, monkeypatch):
