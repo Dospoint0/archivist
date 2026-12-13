@@ -15,7 +15,7 @@ Updated by the lead agent after each module passes.
 | Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
 | Summarizer | hidden 38/38 (fake model); reviewed; fix applied (P-131) | Codex, Claude | 2 | |
 | Writers | phase 1 reviewed and fixed; hidden 59/59 (generated helper 496/496) | Claude, subagents | 4 | D58 phase 2 persistence/parser exists; Writers/Engine wiring pending |
-| Index | hidden 70/70; reviewed — fix round queued (see Queued fixes) | Claude | 2 | onnxruntime kept out of txtai import |
+| Index | hidden 70/70; review fixes applied; 133 Index/Search unit tests | Claude, subagents | 4 | Durable generation/CAS rebuild; actual txtai 9.15.0 pinned; model-backed retrieval benchmark pending |
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
@@ -37,7 +37,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 - **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. Remaining: D58 corrections integration and safe end-to-end commit of existing POSIX source names containing literal backslash or a Windows-drive-like prefix.
 
-- **Index (review 2026-12-09):** (1) `_scratch` changes process-wide SQLite `temp_store_directory` and `tempfile.tempdir` (index.py:398-409) — unsafe with concurrent threads (D26 engine); use per-connection temp settings / explicit dirs instead. (2) Hiding `onnxruntime` in sys.modules during the first txtai import (444-452) can make a concurrent onnxruntime import fail — import txtai once under a global import lock at engine start. (3) Failed updates leak `tmp*.npy` spool files in `<data_dir>/tmp` (692-699) — clean it. (4) No single-writer lock on `data_dir` (678, 692-699, 751) — add a lock file; stale writers must not publish over newer state. (5) Store and check `input_limit`/`prefix_headroom` with the profile ID (544, 725); fsync published files, not just the folder (750).
+- **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly still needs to call the one-time bootstrap with its app-data cache directory.
 
 ## Provisional decisions (lead; owner reviews in batches)
 

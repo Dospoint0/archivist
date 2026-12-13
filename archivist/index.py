@@ -17,55 +17,51 @@ txtai adapter (the smallest that fits, P-94):
 * The graph is a standalone txtai ``networkx`` Graph with one node per indexed
   file. Node attributes hold the typed document and its chunks as JSON; edges
   are the explicit wikilinks only (no similarity edges, IDX-6).
-* txtai writes ``.npy`` spool files with ``tempfile`` and SQLite may spill
-  private temporary databases; both are pointed at ``<data_dir>/tmp`` while a
-  txtai call runs, so nothing is written outside ``data_dir``.
-* ``onnxruntime`` (pulled in by txtai's ONNX model support) is hidden while
-  txtai imports: its import writes telemetry files under the user cache and a
-  ``.ses`` file in the temp dir, and the index never runs an ONNX model.
-* ``import txtai`` imports ``llama_cpp`` unconditionally. The CUDA 12 runtime
-  it needs is preloaded from pip wheels (`archivist._cuda`, P-127). If the
-  native library still cannot load, llama-cpp-python raises ``RuntimeError``,
-  which txtai does not catch (it only tolerates ``ImportError``); txtai is then
-  imported with ``llama_cpp`` masked so txtai takes its own "not installed"
-  path. The mask is removed right after, so later importers see the real error.
-  txtai is imported lazily, inside the data_dir scratch scope, because torch
-  creates a ``torchinductor_<user>`` folder under the temp dir on import.
+* txtai's vector spool and unpublished SQLite databases use a private
+  directory in the staged generation. SQLite temp stores are in memory per
+  connection; neither adapter changes process-wide tempfile or SQLite state.
+* txtai's eager imports require one-time runtime setup: disable ONNX Runtime
+  telemetry, give TorchInductor a stable application-owned cache path, and
+  preload the CUDA 12 runtime from pip wheels (`archivist._cuda`, P-127).
+  No dependency is masked and this configuration is never swapped per call.
 
 Persistence (P-93): each successful `update` writes a complete new generation
 directory ``<data_dir>/gen-<hex>/`` (txtai embeddings + graph) and then
 atomically replaces ``<data_dir>/index.json``, which records the index format
 version, the embedding profile ID and the live generation. A failed update
-leaves the published state and the open index untouched.
+before publication leaves the published state and the open index untouched.
+After an atomic replacement, a directory fsync error leaves both generations
+on disk and the open index follows the visible pointer.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
-import sys
+import stat
 import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from types import FunctionType, SimpleNamespace
+from typing import Any, BinaryIO, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from archivist._cuda import preload_cuda12
-from archivist.errors import IndexCompatibilityError
+from archivist._dependencies import disable_onnx_telemetry
+from archivist.errors import ArchivistError, IndexCompatibilityError
 from archivist.generated import WARNING
 from archivist.types import Location
-
-# CUDA 12 runtime from pip wheels, before txtai (lazily) imports llama_cpp (P-127).
-preload_cuda12()
 
 __all__ = [
     "FORMAT_VERSION",
@@ -75,16 +71,21 @@ __all__ = [
     "IndexedChunk",
     "VaultIndex",
     "chunk_document",
+    "initialize_index_runtime",
     "open_index",
+    "published_index_marker",
+    "rebuild_index",
 ]
 
 FORMAT = "archivist-index"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 _MODEL_CONFIG = ConfigDict(strict=True, frozen=True, extra="forbid")
 _POINTER = "index.json"
+_LOCK_FILE = "index.lock"
 _GEN_PREFIX = "gen-"
 _GEN_RE = re.compile(r"gen-[0-9a-f]{32}")
+_EMBEDDING_FILES = ("config.json", "embeddings", "ids", "scoring", "scoring.terms")
 
 
 # --- typed objects ------------------------------------------------------------
@@ -164,7 +165,12 @@ class IndexHit(BaseModel):
 
 @runtime_checkable
 class EmbeddingProfile(Protocol):
-    """Resident embedding model (llama.cpp GGUF in production, fakes in tests)."""
+    """Resident embedding model (llama.cpp GGUF in production, fakes in tests).
+
+    Profiles may additionally implement ``count_query_tokens(str) -> int``
+    and ``embed_query(str) -> Sequence[float]`` for query-specific instructions.
+    Both receive a question without any Index prefix.
+    """
 
     profile_id: str
     input_limit: int
@@ -372,94 +378,194 @@ def chunk_document(doc: IndexDocument, profile: EmbeddingProfile) -> tuple[Index
 def _query_text(question: str, profile: EmbeddingProfile) -> str:
     """The question, without a note prefix, cut to the profile's input limit."""
     question = question.strip()
-    if profile.count_tokens(question) <= profile.input_limit:
+    count = getattr(profile, "count_query_tokens", profile.count_tokens)
+    if count(question) <= profile.input_limit:
         return question
     low, high = 0, len(question)
+    fitted = ""
     while high - low > 1:
         mid = (low + high) // 2
-        if profile.count_tokens(question[:mid]) <= profile.input_limit:
-            low = mid
+        candidate = question[:mid].rstrip()
+        if count(candidate) <= profile.input_limit:
+            low, fitted = mid, candidate
         else:
             high = mid
-    return question[:low].rstrip()
+    return fitted
 
 
 # --- txtai adapter ------------------------------------------------------------
 
-_TEMP_LOCK = threading.RLock()
+_IMPORT_LOCK = threading.Lock()
 _TXTAI: Any = None
+_RUNTIME_CACHE: Path | None = None
 
 
-@contextlib.contextmanager
-def _scratch(data_dir: Path) -> Iterator[None]:
-    """Point Python tempfile and SQLite temp files at `<data_dir>/tmp` for a txtai call."""
-    tmp = data_dir / "tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    with _TEMP_LOCK:
-        old_tempdir = tempfile.tempdir
-        pragma = sqlite3.connect(":memory:")
-        try:
-            row = pragma.execute("PRAGMA temp_store_directory").fetchone()
-            old_sqlite = row[0] if row else ""
-            pragma.execute(f"PRAGMA temp_store_directory = '{_sql_quote(str(tmp))}'")
-            tempfile.tempdir = str(tmp)
-            yield
-        finally:
-            tempfile.tempdir = old_tempdir
-            pragma.execute(f"PRAGMA temp_store_directory = '{_sql_quote(old_sqlite)}'")
-            pragma.close()
+def initialize_index_runtime(cache_dir: Path) -> None:
+    """Initialize txtai before engine workers use it.
 
-
-def _sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-
-def _txtai() -> Any:
-    """Import txtai with unneeded optional native packages masked (see module docstring).
-
-    * ``onnxruntime``: txtai's ONNX model support imports it at package import.
-      Importing onnxruntime writes a telemetry device ID and SQLite database
-      under ``$XDG_CACHE_HOME/Microsoft/DeveloperTools`` and a ``.ses`` file in
-      the temp dir, i.e. outside ``data_dir``. The index never runs an ONNX
-      model, so it is hidden while txtai imports (txtai treats it as absent).
-    * ``llama_cpp``: masked only if it is installed but its native library
-      cannot load (txtai only tolerates ``ImportError``).
-
-    Masks are removed afterwards, so other modules still import these normally.
+    Pass a stable, absolute application-owned directory, outside any vault
+    that may be rebuilt. This is process startup configuration, not a
+    per-index override. Standalone callers can also let their first actual
+    index operation bootstrap the runtime inside its data directory.
     """
-    global _TXTAI
-    if _TXTAI is None:
-        masked: list[str] = []
-        if "txtai" not in sys.modules:
-            if "onnxruntime" not in sys.modules:
-                masked.append("onnxruntime")
-            if "llama_cpp" not in sys.modules:
-                try:
-                    import llama_cpp  # noqa: F401  (txtai imports it unconditionally)
-                except ImportError:
-                    pass
-                except Exception:  # native library missing
-                    if sys.modules.get("llama_cpp") is None:
-                        masked.append("llama_cpp")
-            for name in masked:
-                sys.modules[name] = None  # type: ignore[assignment]
+    with _IMPORT_LOCK:
+        _import_txtai(Path(cache_dir))
+
+
+def _import_txtai(cache_dir: Path) -> Any:
+    """Called with _IMPORT_LOCK held; leave dependency settings in place."""
+    global _TXTAI, _RUNTIME_CACHE
+    if _RUNTIME_CACHE is not None and cache_dir != _RUNTIME_CACHE:
+        raise ArchivistError(f"Index runtime cache is already configured at {_RUNTIME_CACHE}")
+    if _TXTAI is not None:
+        return _TXTAI
+
+    # Reject redirecting the implicit cache outside its nominated physical path.
+    if not cache_dir.is_absolute() or cache_dir.resolve() != cache_dir:
+        raise ArchivistError(f"Index runtime cache must be an absolute, non-symlink path: {cache_dir}")
+    variable = "TORCHINDUCTOR_CACHE_DIR"
+    configured = os.environ.get(variable)
+    if configured is not None and configured != str(cache_dir):
+        raise ArchivistError(f"{variable} must point to the Index runtime cache {cache_dir}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if not os.access(cache_dir, os.W_OK | os.X_OK):
+        raise ArchivistError(f"Index runtime cache must be writable: {cache_dir}")
+    os.environ.setdefault(variable, str(cache_dir))
+    disable_onnx_telemetry()
+    _RUNTIME_CACHE = cache_dir
+    preload_cuda12()
+
+    import txtai.embeddings
+    import txtai.graph
+
+    _TXTAI = txtai
+    return txtai
+
+
+def _txtai(data_dir: Path) -> Any:
+    with _IMPORT_LOCK:
+        if _TXTAI is None:
+            return _import_txtai(_RUNTIME_CACHE or data_dir / "tmp" / "torchinductor")
+        return _TXTAI
+
+
+def _rebind(method: Callable[..., Any], **overrides: Any) -> Callable[..., Any]:
+    """Keep a txtai implementation but bind its extension points locally."""
+    return FunctionType(
+        method.__code__, {**method.__globals__, **overrides}, method.__name__,
+        method.__defaults__, method.__closure__,
+    )
+
+
+def _new_embeddings(
+    txtai: Any,
+    profile: EmbeddingProfile,
+    config: dict[str, Any] | None = None,
+    *,
+    scratch: Path | None = None,
+) -> Any:
+    base = txtai.embeddings.Embeddings
+    embed_query = getattr(profile, "embed_query", None)
+    query_transform = (
+        _validated_transform(lambda texts: [embed_query(text) for text in texts])
+        if embed_query is not None else None
+    )
+
+    class Embeddings(base):
+        def createscoring(self) -> Any:
+            scoring = super().createscoring()
+            if scoring is not None and scoring.terms is not None:
+                scoring.terms.connect = connect_terms
+            return scoring
+
+        def load_generation(self, folder: Path, trusted: dict[str, Any]) -> None:
+            # This format only stores NumPy, BM25 and ids. Don't call the
+            # generic loader, which deserializes config and resolves plugins.
+            self.config = trusted
+            self.ann = self.createann()
+            self.ann.load(str(folder / "embeddings"))
+            serializer = txtai.serialize.SerializeFactory.create()
+            self.ids = self.createids(serializer.load(str(folder / "ids")))
+            self.scoring = self.createscoring()
+
+            # BM25.load (TFIDF.load) reconstructs Terms and ordinarily loses
+            # the instance connector. Keep its algorithm, provide a local
+            # Terms constructor, and allow MessagePack only (no pickle fallback).
+            omitted = {"config", "terms", "tokenizer", "normalizer"}
+            fields = self.scoring.__dict__.keys() - omitted
+
+            def load_scoring(path: str) -> dict[str, Any]:
+                state = serializer.load(path)
+                if not isinstance(state, dict) or state.keys() != fields:
+                    raise ValueError("incompatible txtai BM25 state")
+                return state
+
+            def terms(*args: Any) -> Any:
+                index = txtai.scoring.Terms(*args)
+                index.connect = connect_terms
+                return index
+
+            load = _rebind(
+                type(self.scoring).load,
+                Serializer=SimpleNamespace(load=load_scoring),
+                Terms=terms,
+            )
+            load(self.scoring, str(folder / "scoring"))
+            self.model = self.loadvectors()
+
+        def loadvectors(self) -> Any:
+            model = super().loadvectors()
+            if model is not None and scratch is not None:
+                model.spool = lambda checkpoint, vectorsid: tempfile.NamedTemporaryFile(
+                    dir=scratch, mode="wb", suffix=".npy", delete=False
+                )
+            if model is not None and query_transform is not None:
+                encode = model.encode
+
+                def encode_category(data: Sequence[str], category: str | None = None) -> Any:
+                    # txtai's external encoder doesn't pass its category to
+                    # the transform; keep BM25 input independent of embedding prefixes.
+                    return query_transform(data) if category == "query" else encode(data, category)
+
+                model.encode = encode_category
+            return model
+
+    def connect_terms(path: str = "") -> sqlite3.Connection:
+        read_only = scratch is None
+        if read_only:
+            # Published generations are immutable. A reader can retain its
+            # already-open snapshot after a writer unlinks the old generation.
+            path = Path(path).as_uri() + "?mode=ro&immutable=1"
+        elif not path:
+            path = str(scratch / "terms.sqlite")
+        connection = sqlite3.connect(path, uri=read_only, check_same_thread=False)
         try:
-            import txtai.embeddings
-            import txtai.graph
-        finally:
-            for name in masked:
-                if name in sys.modules and sys.modules[name] is None:
-                    del sys.modules[name]
-        _TXTAI = txtai
-    return _TXTAI
+            connection.execute("PRAGMA temp_store = MEMORY")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    if scratch is not None:
+        # txtai 9's two update methods hard-code their mmap temp file. Bind
+        # them to a private globals dictionary with only tempfile redirected,
+        # keeping upstream algorithms and not patching any imported module.
+        local_tempfile = SimpleNamespace(
+            NamedTemporaryFile=partial(tempfile.NamedTemporaryFile, dir=scratch)
+        )
+        for name in ("index", "upsert"):
+            setattr(Embeddings, name, _rebind(getattr(base, name), tempfile=local_tempfile))
+    return Embeddings(config)
 
 
-def _transform(profile: EmbeddingProfile):  # noqa: ANN202 - txtai wants a plain function
+def _validated_transform(
+    embed: Callable[[Sequence[str]], Sequence[Sequence[float]]],
+) -> Callable[[Sequence[str]], Any]:
     import numpy as np
 
     def transform(texts: Sequence[str]) -> Any:
         texts = list(texts)
-        vectors = np.asarray(profile.embed(texts), dtype=np.float32)
+        vectors = np.asarray(embed(texts), dtype=np.float32)
         if vectors.ndim != 2 or vectors.shape[0] != len(texts) or vectors.shape[1] < 1:
             raise ValueError(
                 f"embedding profile returned shape {vectors.shape} for {len(texts)} texts"
@@ -474,11 +580,54 @@ def _transform(profile: EmbeddingProfile):  # noqa: ANN202 - txtai wants a plain
 def _embeddings_config(profile: EmbeddingProfile) -> dict[str, Any]:
     return {
         "method": "external",
-        "transform": _transform(profile),
+        "transform": _validated_transform(profile.embed),
         "backend": "numpy",
         "content": False,
         "scoring": {"method": "bm25", "terms": True, "normalize": True},
     }
+
+
+def _require_kind(path: Path, check: Callable[[int], bool]) -> None:
+    if not check(path.lstat().st_mode):
+        raise ValueError(f"invalid Index artifact: {path.name}")
+
+
+def _check_embedding_files(folder: Path) -> None:
+    _require_kind(folder, stat.S_ISDIR)
+    for name in _EMBEDDING_FILES:
+        _require_kind(folder / name, stat.S_ISREG)
+
+
+def _load_embeddings_config(folder: Path, profile: EmbeddingProfile) -> dict[str, Any]:
+    _check_embedding_files(folder)
+    with (folder / "config.json").open(encoding="utf-8") as handle:
+        saved = json.load(handle)
+    trusted = _embeddings_config(profile)
+    fixed = {key: value for key, value in trusted.items() if key != "transform"}
+    metadata = {"dimensions", "offset", "format", "autoid", "build", "update"}
+    if not isinstance(saved, dict) or saved.keys() - fixed.keys() - metadata:
+        raise ValueError("unsupported txtai embedding config fields")
+
+    def matches(actual: Any, expected: Any) -> bool:
+        if type(actual) is not type(expected):
+            return False
+        if isinstance(expected, dict):
+            return actual.keys() == expected.keys() and all(
+                matches(actual[key], value) for key, value in expected.items()
+            )
+        return actual == expected
+
+    if not all(matches(saved.get(key), value) for key, value in fixed.items()):
+        raise ValueError("unexpected txtai embedding config")
+    if saved.get("format", "json") != "json":
+        raise ValueError("unsupported txtai embedding format")
+    for key in ("dimensions", "offset", "autoid"):
+        if key == "autoid" and key not in saved:
+            continue
+        value = saved.get(key)
+        if type(value) is not int or value < (0 if key == "autoid" else 1):
+            raise ValueError(f"invalid txtai embedding {key}")
+    return {**trusted, **{key: saved[key] for key in metadata if key in saved}, "format": "json"}
 
 
 def _save_embeddings(embeddings: Any, path: Path) -> None:
@@ -489,22 +638,123 @@ def _save_embeddings(embeddings: Any, path: Path) -> None:
         embeddings.config["transform"] = transform
 
 
-def _new_graph() -> Any:
-    graph = _txtai().graph.GraphFactory.create({"backend": "networkx"})
+def _new_graph(txtai: Any) -> Any:
+    graph = txtai.graph.GraphFactory.create({"backend": "networkx"})
     graph.initialize()
+    return graph
+
+
+def _load_graph(txtai: Any, path: Path) -> Any:
+    # Read only the format saved by NetworkX.save. Its generic load otherwise
+    # tries legacy TAR extraction into an implicit temporary directory.
+    _require_kind(path, stat.S_ISREG)
+    data = txtai.serialize.SerializeFactory.create().load(str(path))
+    graph = _new_graph(txtai)
+    graph.addnodes(data["nodes"])
+    graph.addedges(data["edges"])
     return graph
 
 
 # --- persistence --------------------------------------------------------------
 
 
+def _open_index_lock(path: Path, *, write: bool) -> BinaryIO:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_RDWR if write else os.O_RDONLY) | nofollow
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            if not write:
+                # On a platform without O_NOFOLLOW even a dangling symlink
+                # can look absent to open. Don't allow it as an empty index.
+                if path.is_symlink():
+                    raise ArchivistError(f"index lock is a symlink: {path}") from None
+                raise
+            try:
+                # If a symlink appeared, exclusive creation cannot follow it.
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or path.is_symlink():
+            raise ArchivistError(f"index lock is a symlink: {path}") from exc
+        raise
+    try:
+        opened, named = os.fstat(fd), path.lstat()
+        if (
+            not stat.S_ISREG(named.st_mode)
+            or not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or not os.path.samestat(opened, named)
+        ):
+            raise ArchivistError(f"index lock is not a unique regular file: {path}")
+        return os.fdopen(fd, "r+b" if write else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _lock_file(handle: BinaryIO, *, write: bool) -> Iterator[None]:
+    if os.name == "nt":  # pragma: no cover - exercised on POSIX in development
+        import msvcrt
+
+        # Windows locks byte ranges. All Index handles lock the first byte,
+        # including an empty lock file (locking beyond EOF is allowed).
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if write else msvcrt.LK_RLCK, 1)
+        try:
+            yield
+        finally:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _fsync_dir(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
+    if os.name == "nt":  # Python cannot open a Windows directory for fsync.
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
         try:
             os.fsync(fd)
-        finally:
-            os.close(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                raise
+    finally:
+        os.close(fd)
+
+
+def _ensure_data_dir(path: Path) -> None:
+    if not path.is_dir():
+        _ensure_data_dir(path.parent)
+        path.mkdir(exist_ok=True)
+        _fsync_dir(path.parent)
+
+
+@contextlib.contextmanager
+def _writer_lock(data_dir: Path) -> Iterator[None]:
+    _ensure_data_dir(data_dir)
+    with _open_index_lock(data_dir / _LOCK_FILE, write=True) as handle, _lock_file(handle, write=True):
+        yield
+
+
+def _fsync_generation(folder: Path) -> None:
+    for child in folder.iterdir():
+        if child.is_dir():
+            _fsync_generation(child)
+        else:
+            with child.open("rb") as handle:
+                os.fsync(handle.fileno())
+    _fsync_dir(folder)
 
 
 def _write_pointer(data_dir: Path, record: dict[str, Any]) -> None:
@@ -517,35 +767,51 @@ def _write_pointer(data_dir: Path, record: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.replace(temp, data_dir / _POINTER)
     except BaseException:
-        temp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            temp.unlink(missing_ok=True)
         raise
-    _fsync_dir(data_dir)
+
+
+def _profile_fields(profile: EmbeddingProfile) -> dict[str, str | int]:
+    return {
+        "embedding_profile": profile.profile_id,
+        "input_limit": profile.input_limit,
+        "prefix_headroom": profile.prefix_headroom,
+    }
+
+
+def _pointer_bytes(data_dir: Path) -> bytes | None:
+    try:
+        return (data_dir / _POINTER).read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 def _read_pointer(data_dir: Path, profile: EmbeddingProfile) -> dict[str, Any] | None:
     path = data_dir / _POINTER
     try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
+        raw = _pointer_bytes(data_dir)
     except OSError as exc:
         raise IndexCompatibilityError(f"cannot read {path}: {exc}") from exc
+    if raw is None:
+        return None
     try:
-        record = json.loads(raw)
+        record = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         raise IndexCompatibilityError(f"index state {path} is not valid JSON") from exc
     if not isinstance(record, dict) or record.get("format") != FORMAT:
         raise IndexCompatibilityError(f"{path} is not an Archivist index")
-    if record.get("version") != FORMAT_VERSION:
+    if type(record.get("version")) is not int or record["version"] != FORMAT_VERSION:
         raise IndexCompatibilityError(
             f"index format version {record.get('version')!r} is not supported "
             f"(expected {FORMAT_VERSION}); rebuild the index"
         )
-    if record.get("embedding_profile") != profile.profile_id:
-        raise IndexCompatibilityError(
-            f"index was built with embedding profile {record.get('embedding_profile')!r}, "
-            f"not {profile.profile_id!r}; rebuild the index"
-        )
+    for key, expected in _profile_fields(profile).items():
+        actual = record.get(key)
+        if type(actual) is not type(expected) or actual != expected:
+            raise IndexCompatibilityError(
+                f"index was built with {key}={actual!r}, not {expected!r}; rebuild the index"
+            )
     generation = record.get("generation")
     if not isinstance(generation, str) or not _GEN_RE.fullmatch(generation):
         raise IndexCompatibilityError(f"{path} names no valid generation")
@@ -560,6 +826,10 @@ class _Entry:
         self.chunks = chunks
 
 
+def _chunk_lookup(entries: dict[str, _Entry]) -> dict[str, IndexedChunk]:
+    return {chunk.id: chunk for entry in entries.values() for chunk in entry.chunks}
+
+
 def _graph_entries(graph: Any) -> dict[str, _Entry]:
     entries: dict[str, _Entry] = {}
     for node, attrs in graph.scan(data=True):
@@ -571,8 +841,8 @@ def _graph_entries(graph: Any) -> dict[str, _Entry]:
     return entries
 
 
-def _build_graph(entries: dict[str, _Entry]) -> Any:
-    graph = _new_graph()
+def _build_graph(txtai: Any, entries: dict[str, _Entry]) -> Any:
+    graph = _new_graph(txtai)
     for file in sorted(entries):
         entry = entries[file]
         graph.addnode(
@@ -585,6 +855,35 @@ def _build_graph(entries: dict[str, _Entry]) -> Any:
             if target != file and target in entries:
                 graph.addedge(file, target)
     return graph
+
+
+def _release(*resources: Any) -> None:
+    """Close all resources without hiding an update error or undoing publication."""
+    for resource in resources:
+        if resource is not None:
+            with contextlib.suppress(Exception):
+                resource.close()
+
+
+def _prepare_update(
+    changed: Sequence[IndexDocument], deleted: Sequence[str]
+) -> tuple[tuple[IndexDocument, ...], list[str]]:
+    changed = tuple(changed)
+    deleted = tuple(deleted)
+    for doc in changed:
+        if not isinstance(doc, IndexDocument):
+            raise TypeError(f"changed holds {type(doc).__name__}, not IndexDocument")
+    for file in deleted:
+        if not isinstance(file, str):
+            raise TypeError(f"deleted holds {type(file).__name__}, not str")
+    changed_files = {doc.file for doc in changed}
+    if len(changed_files) != len(changed):
+        raise ValueError("changed documents name the same file more than once")
+    deleted_files = sorted({_check_path(file) for file in deleted})
+    overlap = changed_files.intersection(deleted_files)
+    if overlap:
+        raise ValueError(f"files both changed and deleted: {sorted(overlap)}")
+    return changed, deleted_files
 
 
 # --- the index ----------------------------------------------------------------
@@ -601,6 +900,7 @@ class VaultIndex:
     ) -> None:
         self._data_dir = data_dir
         self._profile = profile
+        self._profile_record = _profile_fields(profile)
         self._lock = threading.RLock()
         self._closed = False
         self._generation: str | None = None
@@ -615,163 +915,225 @@ class VaultIndex:
 
     def _load(self, record: dict[str, Any]) -> None:
         folder = self._data_dir / record["generation"]
+        txtai = _txtai(self._data_dir)
         embeddings = graph = None
         try:
-            with _scratch(self._data_dir):
-                txtai = _txtai()
-                graph = txtai.graph.GraphFactory.create({"backend": "networkx"})
-                graph.load(str(folder / "graph"))
-                entries = _graph_entries(graph)
-                if any(entry.chunks for entry in entries.values()):
-                    embeddings = txtai.embeddings.Embeddings()
-                    embeddings.load(
-                        str(folder / "embeddings"),
-                        config={"transform": _transform(self._profile)},
-                    )
+            _require_kind(folder, stat.S_ISDIR)
+            graph = _load_graph(txtai, folder / "graph")
+            entries = _graph_entries(graph)
+            if any(entry.chunks for entry in entries.values()):
+                embeddings = self._load_embeddings(txtai, folder / "embeddings")
         except Exception as exc:  # any unreadable persisted state means "rebuild"
-            if embeddings is not None:
-                embeddings.close()
+            _release(embeddings, graph)
             raise IndexCompatibilityError(
                 f"index generation {folder} is unreadable ({type(exc).__name__}: {exc}); "
                 "rebuild the index"
             ) from exc
-        self._install(record["generation"], embeddings, graph, entries)
+        self._install(record["generation"], embeddings, graph, entries, _chunk_lookup(entries))
 
     def _install(
-        self, generation: str | None, embeddings: Any, graph: Any, entries: dict[str, _Entry]
+        self,
+        generation: str | None,
+        embeddings: Any,
+        graph: Any,
+        entries: dict[str, _Entry],
+        by_id: dict[str, IndexedChunk],
     ) -> None:
         self._generation, self._embeddings, self._graph = generation, embeddings, graph
-        self._entries = entries
-        self._by_id = {c.id: c for entry in entries.values() for c in entry.chunks}
+        self._entries, self._by_id = entries, by_id
+
+    def _adopt(
+        self,
+        generation: str,
+        embeddings: Any,
+        graph: Any,
+        entries: dict[str, _Entry],
+        by_id: dict[str, IndexedChunk],
+    ) -> None:
+        old_embeddings, old_graph = self._embeddings, self._graph
+        self._install(generation, embeddings, graph, entries, by_id)
+        _release(old_embeddings, old_graph)
 
     def _check_open(self) -> None:
         if self._closed:
             raise ValueError("operation on a closed VaultIndex")
 
+    def _check_profile_unchanged(self) -> None:
+        _check_profile(self._profile)
+        if self._profile_record != _profile_fields(self._profile):
+            raise ArchivistError("embedding profile changed while the index was open; reopen it")
+
+    def _load_embeddings(self, txtai: Any, folder: Path, scratch: Path | None = None) -> Any:
+        config = _load_embeddings_config(folder, self._profile)
+        embeddings = _new_embeddings(txtai, self._profile, scratch=scratch)
+        try:
+            embeddings.load_generation(folder, config)
+        except BaseException:
+            _release(embeddings)
+            raise
+        return embeddings
+
     def _stage_embeddings(
         self,
+        txtai: Any,
         stage: Path,
         staged: dict[str, _Entry],
         removed: list[str],
         added: list[tuple[str, str, None]],
         live: int,
     ) -> Any:
-        """New txtai embeddings for the staged generation, or None when empty."""
-        txtai = _txtai()
+        """Write txtai's stage with private scratch, then reopen it read-only."""
         if live == 0:
             return None
+        folder = stage / "embeddings"
         old = self._embeddings
         offset = old.config.get("offset", 0) if old is not None else 0
         survivors = live - len(added)
-        # Rebuild from scratch when there is nothing to keep or deleted rows
-        # (txtai keeps them as zero vectors) would outnumber live ones.
-        if old is None or survivors == 0 or offset + len(added) - live > live:
-            rows = [
-                (c.id, c.prepared, None)
-                for file in sorted(staged)
-                for c in staged[file].chunks
-            ]
-            embeddings = txtai.embeddings.Embeddings(_embeddings_config(self._profile))
-            embeddings.index(rows)
-        else:
-            assert self._generation is not None
-            shutil.copytree(
-                self._data_dir / self._generation / "embeddings", stage / "embeddings"
-            )
-            embeddings = txtai.embeddings.Embeddings()
-            embeddings.load(
-                str(stage / "embeddings"), config={"transform": _transform(self._profile)}
-            )
-            if removed:
-                embeddings.delete(removed)
-            if added:
-                embeddings.upsert(added)
-        _save_embeddings(embeddings, stage / "embeddings")
-        return embeddings
+        with tempfile.TemporaryDirectory(dir=stage, prefix="scratch-") as temp:
+            scratch = Path(temp)
+            embeddings = None
+            try:
+                # Compact when no old chunks survive, or deleted rows would
+                # outnumber live ones (txtai leaves zero vectors in their slots).
+                if old is None or survivors == 0 or offset + len(added) - live > live:
+                    rows = [
+                        (c.id, c.prepared, None)
+                        for file in sorted(staged)
+                        for c in staged[file].chunks
+                    ]
+                    embeddings = _new_embeddings(
+                        txtai, self._profile, _embeddings_config(self._profile), scratch=scratch
+                    )
+                    embeddings.index(rows)
+                else:
+                    assert self._generation is not None
+                    source = self._data_dir / self._generation
+                    _require_kind(source, stat.S_ISDIR)
+                    _check_embedding_files(source / "embeddings")
+                    folder.mkdir()
+                    for name in _EMBEDDING_FILES:
+                        shutil.copyfile(source / "embeddings" / name, folder / name)
+                    embeddings = self._load_embeddings(txtai, folder, scratch)
+                    if removed:
+                        embeddings.delete(removed)
+                    if added:
+                        embeddings.upsert(added)
+                _save_embeddings(embeddings, folder)
+            finally:
+                _release(embeddings)
+        return self._load_embeddings(txtai, folder)
 
     def _cleanup(self) -> None:
         """Remove superseded generations and stray temp files (single writer)."""
         with contextlib.suppress(OSError):
             for child in self._data_dir.iterdir():
-                if child.name.startswith(_GEN_PREFIX) and child.name != self._generation:
+                if _GEN_RE.fullmatch(child.name) and child.name != self._generation:
                     shutil.rmtree(child, ignore_errors=True)
                 elif child.name.startswith(f".{_POINTER}.") and child.name.endswith(".tmp"):
                     child.unlink(missing_ok=True)
+            legacy_tmp = self._data_dir / "tmp"
+            if not legacy_tmp.is_symlink():
+                for spool in legacy_tmp.glob("tmp*.npy"):
+                    spool.unlink(missing_ok=True)
 
     # public -------------------------------------------------------------------
 
     def update(self, changed: Sequence[IndexDocument], deleted: Sequence[str]) -> None:
         """Replace the data of `changed` files, drop `deleted` ones, then persist."""
-        changed = tuple(changed)
-        deleted = tuple(deleted)
-        for doc in changed:
-            if not isinstance(doc, IndexDocument):
-                raise TypeError(f"changed holds {type(doc).__name__}, not IndexDocument")
-        for file in deleted:
-            if not isinstance(file, str):
-                raise TypeError(f"deleted holds {type(file).__name__}, not str")
-        changed_files = [doc.file for doc in changed]
-        if len(set(changed_files)) != len(changed_files):
-            raise ValueError("changed documents name the same file more than once")
-        deleted_files = sorted({_check_path(file) for file in deleted})
-        overlap = set(changed_files) & set(deleted_files)
-        if overlap:
-            raise ValueError(f"files both changed and deleted: {sorted(overlap)}")
+        changed, deleted_files = _prepare_update(changed, deleted)
         with self._lock:
             self._check_open()
-            current = self._entries
-            # Unchanged documents (same profile => same chunks) need no work.
-            todo = sorted(
-                (doc for doc in changed if doc.file not in current or current[doc.file].document != doc),
-                key=lambda doc: doc.file,
-            )
-            gone = [file for file in deleted_files if file in current]
-            if not todo and not gone:
+            if not changed and not deleted_files:
                 return
-            fresh = {doc.file: _Entry(doc, chunk_document(doc, self._profile)) for doc in todo}
-            staged = {f: e for f, e in current.items() if f not in fresh and f not in gone}
-            staged.update(fresh)
-            removed = sorted(
-                c.id for f in [*fresh, *gone] if f in current for c in current[f].chunks
-            )
-            added = [(c.id, c.prepared, None) for f in sorted(fresh) for c in fresh[f].chunks]
-            live = sum(len(entry.chunks) for entry in staged.values())
+            self._check_profile_unchanged()
+            if not changed and self._generation is None and not self._data_dir.exists():
+                return  # deleting from a never-created empty index writes nothing
+            with _writer_lock(self._data_dir):
+                record = _read_pointer(self._data_dir, self._profile)
+                if (record["generation"] if record else None) != self._generation:
+                    raise ArchivistError("index changed since it was opened; reopen before updating")
+                self._update_locked(changed, deleted_files)
 
-            self._data_dir.mkdir(parents=True, exist_ok=True)
-            generation = f"{_GEN_PREFIX}{uuid.uuid4().hex}"
-            stage = self._data_dir / generation
-            embeddings = graph = None
-            try:
-                stage.mkdir()
-                with _scratch(self._data_dir):
-                    embeddings = self._stage_embeddings(stage, staged, removed, added, live)
-                    graph = _build_graph(staged)
-                    graph.save(str(stage / "graph"))
-                _fsync_dir(stage)
-                _write_pointer(
-                    self._data_dir,
-                    {
-                        "format": FORMAT,
-                        "version": FORMAT_VERSION,
-                        "embedding_profile": self._profile.profile_id,
-                        "generation": generation,
-                        "txtai": getattr(_txtai(), "__version__", "unknown"),
-                        "files": len(staged),
-                        "chunks": live,
-                    },
-                )
-            except BaseException:
-                if embeddings is not None:
-                    embeddings.close()
+    def _update_locked(
+        self,
+        changed: Sequence[IndexDocument],
+        deleted: Sequence[str],
+        *,
+        force: bool = False,
+    ) -> None:
+        current = self._entries
+        # Unchanged documents (same profile => same chunks) need no work.
+        todo = sorted(
+            (doc for doc in changed if doc.file not in current or current[doc.file].document != doc),
+            key=lambda doc: doc.file,
+        )
+        gone = [file for file in deleted if file in current]
+        if not force and not todo and not gone:
+            if self._generation is not None:
+                # A previous attempt may have published but failed to sync
+                # the directory; make an identical retry durable too.
+                _fsync_dir(self._data_dir)
+                self._cleanup()
+            return
+        fresh = {doc.file: _Entry(doc, chunk_document(doc, self._profile)) for doc in todo}
+        staged = {f: e for f, e in current.items() if f not in fresh and f not in gone}
+        staged.update(fresh)
+        removed = sorted(c.id for f in [*fresh, *gone] if f in current for c in current[f].chunks)
+        added = [(c.id, c.prepared, None) for f in sorted(fresh) for c in fresh[f].chunks]
+        by_id = _chunk_lookup(staged)
+        live = len(by_id)
+
+        txtai = _txtai(self._data_dir)
+        generation = f"{_GEN_PREFIX}{uuid.uuid4().hex}"
+        stage = self._data_dir / generation
+        stage.mkdir()
+        embeddings = graph = None
+        publishing = False
+        try:
+            embeddings = self._stage_embeddings(txtai, stage, staged, removed, added, live)
+            graph = _build_graph(txtai, staged)
+            graph.save(str(stage / "graph"))
+            self._check_profile_unchanged()
+            _fsync_generation(stage)
+            # Persist the generation's name before the pointer can reference it.
+            _fsync_dir(self._data_dir)
+            publishing = True
+            _write_pointer(
+                self._data_dir,
+                {
+                    "format": FORMAT,
+                    "version": FORMAT_VERSION,
+                    **self._profile_record,
+                    "generation": generation,
+                    "txtai": getattr(txtai, "__version__", "unknown"),
+                    "files": len(staged),
+                    "chunks": live,
+                },
+            )
+        except BaseException:
+            # An interrupt can arrive just after replace completes. Do not
+            # remove a generation the pointer may already reference.
+            removable = True
+            if publishing:
+                try:
+                    record = _read_pointer(self._data_dir, self._profile)
+                except IndexCompatibilityError:
+                    removable = False
+                else:
+                    if record is not None and record["generation"] == generation:
+                        self._adopt(generation, embeddings, graph, staged, by_id)
+                        raise
+            _release(embeddings, graph)
+            if removable:
                 shutil.rmtree(stage, ignore_errors=True)
-                raise
-            old_embeddings, old_graph = self._embeddings, self._graph
-            self._install(generation, embeddings, graph, staged)
-            if old_embeddings is not None:
-                old_embeddings.close()
-            if old_graph is not None:
-                old_graph.close()
-            self._cleanup()
+            raise
+
+        self._adopt(generation, embeddings, graph, staged, by_id)
+        # The pointer already names the new generation. On a directory fsync
+        # failure report the error, but leave both generations intact: either
+        # one may be needed after a crash.
+        _fsync_dir(self._data_dir)
+        self._cleanup()
 
     def hybrid(self, question: str, *, limit: int) -> tuple[IndexHit, ...]:
         """Keyword + vector hits from txtai, best first, ties by chunk ID."""
@@ -781,12 +1143,12 @@ class VaultIndex:
             raise ValueError(f"limit must be a non-negative int, got {limit!r}")
         with self._lock:
             self._check_open()
+            self._check_profile_unchanged()
             query = _query_text(question, self._profile)
             if limit == 0 or not query or self._embeddings is None or not self._by_id:
                 return ()
-            with _scratch(self._data_dir):
-                # Ask for every candidate so ties at the cut are ordered by ID.
-                results = self._embeddings.search(query, limit=len(self._by_id))
+            # Ask for every candidate so ties at the cut are ordered by ID.
+            results = self._embeddings.search(query, limit=len(self._by_id))
             scored = sorted(
                 ((float(score), uid) for uid, score in results if uid in self._by_id),
                 key=lambda item: (-item[0], item[1]),
@@ -840,7 +1202,7 @@ class VaultIndex:
                 self._embeddings.close()
             if self._graph is not None:
                 self._graph.close()
-            self._install(None, None, None, {})
+            self._install(None, None, None, {}, {})
 
     def __enter__(self) -> VaultIndex:
         return self
@@ -852,13 +1214,60 @@ class VaultIndex:
 def open_index(data_dir: Path, profile: EmbeddingProfile) -> VaultIndex:
     """Open (or start empty) the index stored under the app-data `data_dir` (D22).
 
-    Raises IndexCompatibilityError when stored state has another format version
-    or embedding profile ID, or cannot be read; the engine then rebuilds.
-    Nothing is written until the first `update`.
+    Raises IndexCompatibilityError when stored state has different format or
+    profile metadata or cannot be read; the engine then rebuilds. Opening an
+    absent index does not create anything.
     """
     _check_profile(profile)
-    data_dir = Path(data_dir).absolute()
+    data_dir = Path(data_dir).resolve()
     if data_dir.exists() and not data_dir.is_dir():
         raise NotADirectoryError(f"index data_dir is not a directory: {data_dir}")
-    record = _read_pointer(data_dir, profile)
-    return VaultIndex(data_dir, profile, record)
+    lock_path = data_dir / _LOCK_FILE
+    try:
+        handle = _open_index_lock(lock_path, write=False)
+    except FileNotFoundError:
+        # No lock file is normal on first open. Read old metadata too so a
+        # legacy format gets a rebuild message. If a writer just published a
+        # modern pointer, it must have created the lock and we load under it.
+        record = _read_pointer(data_dir, profile)
+        if record is None:
+            return VaultIndex(data_dir, profile, None)
+        try:
+            handle = _open_index_lock(lock_path, write=False)
+        except FileNotFoundError as exc:
+            raise IndexCompatibilityError(f"missing index lock file under {data_dir}") from exc
+    with handle, _lock_file(handle, write=False):
+        record = _read_pointer(data_dir, profile)
+        return VaultIndex(data_dir, profile, record)
+
+
+def published_index_marker(data_dir: Path) -> str | None:
+    """Hash the current pointer, readable even if its contents are incompatible.
+
+    An absent pointer has marker None. This does not load txtai, write to disk,
+    or wait for an update to stage: replacement is atomic.
+    """
+    raw = _pointer_bytes(Path(data_dir))
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def rebuild_index(
+    data_dir: Path,
+    profile: EmbeddingProfile,
+    documents: Sequence[IndexDocument],
+    *,
+    expected_marker: str | None,
+) -> None:
+    """Replace an index with a full snapshot if the observed pointer is current.
+
+    Stage from the supplied documents without loading or removing the old
+    state. This can rebuild an incompatible pointer or publish an empty index.
+    """
+    _check_profile(profile)
+    documents, _ = _prepare_update(documents, ())
+    data_dir = Path(data_dir).resolve()
+    with _writer_lock(data_dir):
+        if published_index_marker(data_dir) != expected_marker:
+            raise ArchivistError("index changed since it was inspected; retry the rebuild")
+        with VaultIndex(data_dir, profile, None) as index:
+            index._update_locked(documents, (), force=True)
