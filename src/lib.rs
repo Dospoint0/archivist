@@ -42,8 +42,8 @@ impl From<CoreError> for PyErr {
     }
 }
 
-/// (path, kind, hash, sources, size, mtime_ns) as exchanged with Python;
-/// size and mtime_ns are the optional stat cache (P-47).
+/// (path, kind, hash, sources, size, mtime_ns, correction_json) as exchanged
+/// with Python. The optional JSON bridges Rust and Python's typed D58 models.
 type ManifestRow = (
     String,
     String,
@@ -51,6 +51,7 @@ type ManifestRow = (
     Vec<String>,
     Option<u64>,
     Option<i64>,
+    Option<String>,
 );
 
 /// `sha256:<hex>` of a file's bytes. Reads only.
@@ -62,20 +63,29 @@ fn hash_file(py: Python<'_>, path: PathBuf) -> PyResult<String> {
 /// Read `<root>/.archivist/manifest.json` as rows sorted by path.
 #[pyfunction]
 fn load_manifest(py: Python<'_>, root: PathBuf) -> PyResult<Vec<ManifestRow>> {
-    let manifest = py.detach(|| vault::load_manifest(&root))?;
-    Ok(manifest
-        .into_iter()
-        .map(|(path, rec)| {
-            (
-                path,
-                rec.kind,
-                rec.hash,
-                rec.sources,
-                rec.size,
-                rec.mtime_ns,
-            )
-        })
-        .collect())
+    Ok(py.detach(|| -> Result<_, CoreError> {
+        vault::load_manifest(&root)?
+            .into_iter()
+            .map(|(path, rec)| {
+                let correction_json = rec
+                    .correction
+                    .map(|state| serde_json::to_string(&state))
+                    .transpose()
+                    .map_err(|err| {
+                        CoreError::Manifest(format!("correction for {path:?}: {err}"))
+                    })?;
+                Ok((
+                    path,
+                    rec.kind,
+                    rec.hash,
+                    rec.sources,
+                    rec.size,
+                    rec.mtime_ns,
+                    correction_json,
+                ))
+            })
+            .collect()
+    })?)
 }
 
 /// (size, mtime_ns) of a generated file whose hash equals `hash`, else None.
@@ -92,27 +102,39 @@ fn generated_stat(
 /// Atomically write the manifest from rows.
 #[pyfunction]
 fn save_manifest(py: Python<'_>, root: PathBuf, rows: Vec<ManifestRow>) -> PyResult<()> {
-    let files: vault::Manifest = rows
-        .into_iter()
-        .map(|(path, kind, hash, sources, size, mtime_ns)| {
-            // The stat cache is only meaningful as a pair.
-            let (size, mtime_ns) = match (size, mtime_ns) {
-                (Some(s), Some(m)) => (Some(s), Some(m)),
-                _ => (None, None),
-            };
-            (
-                path,
-                vault::ManifestRecord {
-                    kind,
-                    hash,
-                    sources,
-                    size,
-                    mtime_ns,
+    py.detach(move || {
+        let files: Result<vault::Manifest, CoreError> = rows
+            .into_iter()
+            .map(
+                |(path, kind, hash, sources, size, mtime_ns, correction_json)| {
+                    // The stat cache is only meaningful as a pair.
+                    let (size, mtime_ns) = match (size, mtime_ns) {
+                        (Some(s), Some(m)) => (Some(s), Some(m)),
+                        _ => (None, None),
+                    };
+                    let correction = correction_json
+                        .as_deref()
+                        .map(vault::CorrectionState::from_json)
+                        .transpose()
+                        .map_err(|err| {
+                            CoreError::Manifest(format!("correction for {path:?}: {err}"))
+                        })?;
+                    Ok((
+                        path,
+                        vault::ManifestRecord {
+                            kind,
+                            hash,
+                            sources,
+                            size,
+                            mtime_ns,
+                            correction,
+                        },
+                    ))
                 },
             )
-        })
-        .collect();
-    py.detach(|| vault::save_manifest(&root, files))?;
+            .collect();
+        vault::save_manifest(&root, files?)
+    })?;
     Ok(())
 }
 
@@ -189,6 +211,7 @@ fn scan(
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("_manifest_has_corrections", true)?;
     m.add("RootError", py.get_type::<RootError>())?;
     m.add("ManifestFormatError", py.get_type::<ManifestFormatError>())?;
     m.add("StateFormatError", py.get_type::<StateFormatError>())?;

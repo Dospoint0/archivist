@@ -432,7 +432,122 @@ fn read_versioned_json<T: for<'de> Deserialize<'de>>(
 }
 
 // ---------------------------------------------------------------------------
-// Manifest (P-17, P-47)
+// Manifest (P-17, P-47, D58)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionRemoval {
+    section: String,
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionReplacement {
+    section: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionState {
+    baseline_body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_accepted_hash: Option<String>,
+    #[serde(default)]
+    user_managed_aliases: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<CorrectionRemoval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacements: Vec<CorrectionReplacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+}
+
+impl CorrectionState {
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let value = serde_json::from_str(json).map_err(|err| err.to_string())?;
+        Self::from_value(value)
+    }
+
+    fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        // Serde structs can otherwise deserialize positional arrays as well as
+        // objects. In the manifest every correction record must be an object.
+        if !value.is_object() {
+            return Err("correction must be an object".into());
+        }
+        for field in ["removals", "replacements"] {
+            if value[field]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| !item.is_object()))
+            {
+                return Err(format!("correction {field} must contain only objects"));
+            }
+        }
+        let state: Self = serde_json::from_value(value).map_err(|err| err.to_string())?;
+        check_correction_hash(state.source_fingerprint.as_deref(), "source_fingerprint")?;
+        check_correction_hash(state.last_accepted_hash.as_deref(), "last_accepted_hash")?;
+        for replacement in &state.replacements {
+            check_correction_hash(
+                replacement.source_fingerprint.as_deref(),
+                "replacement source_fingerprint",
+            )?;
+        }
+        for removal in &state.removals {
+            if let Some(source) = &removal.source {
+                let windows_drive =
+                    matches!(source.as_bytes(), [a, b':', ..] if a.is_ascii_alphabetic());
+                if source.is_empty()
+                    || source.contains('\\')
+                    || windows_drive
+                    || split_relative(source).is_none()
+                {
+                    return Err(
+                        "correction removal source must be a vault-relative file path".into(),
+                    );
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+fn check_correction_hash(hash: Option<&str>, field: &str) -> Result<(), String> {
+    if hash.is_some_and(|hash| {
+        !hash.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }) {
+        return Err(format!(
+            "correction {field} must be sha256: plus 64 lowercase hex digits"
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_correction<'de, D>(deserializer: D) -> Result<Option<CorrectionState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(CorrectionState::from_value)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,6 +562,13 @@ pub struct ManifestRecord {
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_ns: Option<i64>,
+    /// Optional D58 metadata; manifests without it retain the v1 shape.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_correction"
+    )]
+    pub correction: Option<CorrectionState>,
 }
 
 #[derive(Serialize, Deserialize)]

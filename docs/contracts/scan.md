@@ -8,11 +8,33 @@ SPEC: D8, D12, D15, D22, D52–D60. Provisional items: P-8 to P-17 in PROGRESS.m
 ```python
 ManifestKind = Literal["companion", "entity", "folder_summary", "aliases"]
 
+class CorrectionRemoval(BaseModel):
+    section: str; key: str
+    source: str | None = None
+    entity: str | None = None
+    entity_type: str | None = None
+    alias: str | None = None
+    quote: str | None = None
+
+class CorrectionReplacement(BaseModel):
+    section: str; text: str
+    source_fingerprint: str | None = None
+
+class CorrectionState(BaseModel):
+    baseline_body: str
+    source_fingerprint: str | None = None
+    last_accepted_hash: str | None = None
+    user_managed_aliases: bool = False
+    removals: tuple[CorrectionRemoval, ...] = ()
+    replacements: tuple[CorrectionReplacement, ...] = ()
+    identity: str | None = None
+
 class ManifestEntry(BaseModel):
     path: str                      # vault-relative path of the generated file (actual name, D60)
     kind: ManifestKind
-    hash: str                      # "sha256:<hex>" of the bytes the app last wrote
+    hash: str                      # "sha256:<hex>" of last published or explicitly acknowledged bytes
     sources: tuple[str, ...] = ()  # vault-relative source files or folders; () = none (e.g. entity pages)
+    correction: CorrectionState | None = None  # optional D58 metadata in v1, see Writers
 
 class ScanError(BaseModel):
     path: str
