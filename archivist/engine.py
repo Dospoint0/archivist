@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -20,7 +21,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import platformdirs
 from pydantic import BaseModel, ConfigDict
@@ -29,7 +30,7 @@ from archivist import writers
 from archivist.answer import AnswerModel, DraftAttempt, draft_attempt
 from archivist.errors import ArchivistError, EditedFileError, IndexCompatibilityError
 from archivist.extraction import ExtractionModel, ExtractionSource, SourceSpan, choose_date, extract_entities
-from archivist.facts import FactStore
+from archivist.facts import FactStore, WriterState
 from archivist.generated import write_generated
 from archivist.index import EmbeddingProfile, IndexDocument, IndexHit, _spans
 from archivist.scan import Manifest, ScanResult, commit_state, hash_file, scan
@@ -63,7 +64,7 @@ _PDF = frozenset({".pdf"})
 _IMAGE = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif"})
 _AUDIO = frozenset({".mp3", ".m4a", ".wav", ".ogg", ".oga", ".opus", ".flac", ".aac"})
 _SETTINGS_VERSION = 1
-_RECORD_VERSION = 1
+_RECORD_VERSION = 2
 
 
 # --- typed results ---------------------------------------------------------------
@@ -139,6 +140,28 @@ def _open_txtai_index(data_dir: Path, profile: EmbeddingProfile) -> IndexStore:
     return open_index(data_dir, profile)
 
 
+class IndexRebuilder(Protocol):
+    def __call__(
+        self, data_dir: Path, profile: EmbeddingProfile,
+        documents: Sequence[IndexDocument], *, expected_marker: str | None,
+    ) -> None: ...
+
+
+def _txtai_marker(data_dir: Path) -> str | None:
+    from archivist.index import published_index_marker
+
+    return published_index_marker(data_dir)
+
+
+def _rebuild_txtai_index(
+    data_dir: Path, profile: EmbeddingProfile, documents: Sequence[IndexDocument],
+    *, expected_marker: str | None,
+) -> None:
+    from archivist.index import rebuild_index
+
+    rebuild_index(data_dir, profile, documents, expected_marker=expected_marker)
+
+
 @dataclass(frozen=True, kw_only=True)
 class Components:
     """Every heavy dependency of the engine, in one injectable object."""
@@ -148,8 +171,15 @@ class Components:
     open_index: Callable[[Path, EmbeddingProfile], IndexStore] = field(
         default=_open_txtai_index
     )
+    index_marker: Callable[[Path], str | None] | None = None
+    rebuild_index: IndexRebuilder | None = None
 
     def __post_init__(self) -> None:
+        if self.open_index is _open_txtai_index:
+            if self.index_marker is None:
+                object.__setattr__(self, "index_marker", _txtai_marker)
+            if self.rebuild_index is None:
+                object.__setattr__(self, "rebuild_index", _rebuild_txtai_index)
         if isinstance(self.scan_dpi, bool) or not isinstance(self.scan_dpi, int) or self.scan_dpi < 1:
             raise ValueError(f"scan_dpi must be a positive int, got {self.scan_dpi!r}")
 
@@ -264,9 +294,28 @@ def write_settings(root: str | os.PathLike, include_hidden: bool) -> None:
 
 def _root(root: str | os.PathLike) -> Path:
     path = Path(os.fsdecode(os.fspath(root))).absolute()
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ArchivistError(f"cannot resolve notes folder: {path}") from exc
     if not path.is_dir():
         raise ArchivistError(f"notes folder does not exist or is not a folder: {path}")
     return path
+
+
+def _root_identity(root: Path) -> tuple[int, int]:
+    try:
+        info = root.stat(follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode) and root.resolve(strict=True) == root:
+            return info.st_dev, info.st_ino
+    except (OSError, RuntimeError):
+        pass
+    raise ArchivistError(f"notes folder changed during sync: {root}")
+
+
+def _check_root_identity(root: Path, expected: tuple[int, int]) -> None:
+    if _root_identity(root) != expected:
+        raise ArchivistError(f"notes folder changed during sync: {root}")
 
 
 def _ext(path: str) -> str:
@@ -340,8 +389,102 @@ def _marker_kind(source: str) -> str:
     return "markdown"
 
 
-def _mtime(path: Path) -> datetime:
-    return datetime.fromtimestamp(path.stat().st_mtime, UTC)
+@contextlib.contextmanager
+def _open_regular(
+    root: Path, relative: str, identity: tuple[int, int],
+) -> Iterator[BinaryIO]:
+    """Anchor each component under the chosen root; never open a vault symlink."""
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise OSError(f"invalid relative file path: {relative!r}")
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        raise OSError("this platform does not support safe vault file opens")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with contextlib.ExitStack() as stack:
+        parent = os.open(root, directory_flags)
+        stack.callback(os.close, parent)
+        actual = os.fstat(parent)
+        if (actual.st_dev, actual.st_ino) != identity:
+            raise OSError(f"notes folder changed during sync: {root}")
+        for part in parts[:-1]:
+            parent = os.open(part, directory_flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(parts[-1], file_flags, dir_fd=parent)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(f"not a regular file: {relative}")
+            yield handle
+
+
+def _physical_path(path: str, physical: Mapping[str, str]) -> str:
+    parent, _, name = path.rpartition("/")
+    if path in physical:
+        return physical[path]
+    return f"{physical.get(parent, parent)}/{name}" if parent else name
+
+
+def _mtime(handle: BinaryIO) -> datetime:
+    return datetime.fromtimestamp(os.fstat(handle.fileno()).st_mtime, UTC)
+
+
+def _source_hashes(state_path: Path) -> dict[str, str]:
+    # scan()/commit_state() validate this P-11 record; only the source hashes
+    # are needed here to check which requested commits actually took effect.
+    try:
+        files = json.loads(state_path.read_bytes())["files"]
+    except FileNotFoundError:
+        return {}
+    return {path: record["hash"] for path, record in files.items()}
+
+
+def _within(path: str, folder: str) -> bool:
+    return not folder or path == folder or path.startswith(folder + "/")
+
+
+@dataclass(frozen=True)
+class _IndexRecord:
+    marker: str | None
+    files: dict[str, str]
+
+
+def _read_index_record(vault: Path) -> _IndexRecord | None:
+    try:
+        data = json.loads((vault / "indexed.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != _RECORD_VERSION:
+        return None
+    marker, files = data.get("marker"), data.get("files")
+    if marker is not None and not isinstance(marker, str):
+        return None
+    if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+        return None
+    return _IndexRecord(marker, files)
+
+
+def _save_index_record(vault: Path, record: _IndexRecord) -> None:
+    path = vault / "indexed.json"
+    temp = path.with_name(f".indexed.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump({
+                "version": _RECORD_VERSION, "marker": record.marker, "files": record.files,
+            }, stream, sort_keys=True)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink(missing_ok=True)
+
+
+def _index_needs_repair(vault: Path, read_marker: Callable[[Path], str | None] | None) -> bool:
+    record = _read_index_record(vault)
+    if record is None or (vault / "index.pending").exists():
+        return True
+    folder = vault / "index"
+    if record.files and not folder.is_dir():
+        return True
+    return read_marker is not None and read_marker(folder) != record.marker
 
 
 # --- engine -------------------------------------------------------------------------------
@@ -370,9 +513,10 @@ class Engine:
             self._factory, self._components = components, None
         else:
             raise TypeError("components must be a Components, a factory or None")
+        self._default_components = components is None
         self._now = now
         self._lock = threading.RLock()
-        self._index: tuple[Path, int, IndexStore] | None = None
+        self._index: tuple[Path, EmbeddingProfile, str | None, IndexStore] | None = None
         self._closed = False
 
     # paths ----------------------------------------------------------------------------
@@ -405,7 +549,7 @@ class Engine:
 
     def _drop_index(self) -> None:
         if self._index is not None:
-            index, self._index = self._index[2], None
+            index, self._index = self._index[-1], None
             index.close()
 
     def close(self) -> None:
@@ -427,11 +571,19 @@ class Engine:
 
     # status -----------------------------------------------------------------------------
 
+    def _marker_reader(self) -> Callable[[Path], str | None] | None:
+        if self._components is not None:
+            return self._components.index_marker
+        return _txtai_marker if self._default_components else None
+
     def status(self, root: str | os.PathLike) -> VaultStatus:
         """Read-only: scan, underscore warnings and pending aliases (no models)."""
         root_path = _root(root)
         hidden = read_settings(root_path)
-        result = scan(root_path, state_path=self.state_path(root_path), include_hidden=hidden)
+        vault = self.vault_dir(root_path)
+        result = scan(root_path, state_path=vault / "state.json", include_hidden=hidden)
+        if not result.stale and _index_needs_repair(vault, self._marker_reader()):
+            result = result.model_copy(update={"stale": True})
         manifest = Manifest.load(root_path)
         snap = writers.snapshot(root_path, manifest, include_hidden=hidden)
         underscore = tuple(s for s in snap.sources if s.rsplit("/", 1)[-1].startswith("_"))
@@ -465,23 +617,41 @@ class Engine:
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    @contextlib.contextmanager
+    def _vault_read_lock(self, vault: Path) -> Iterator[None]:
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - non-POSIX: in-process lock only
+            yield
+            return
+        try:
+            handle = (vault / "sync.lock").open("rb")
+        except FileNotFoundError:
+            yield  # no sync has published an index for this vault yet
+            return
+        with handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            yield
+
     def sync(self, root: str | os.PathLike, *, include_hidden: bool | None = None) -> SyncReport:
         """Convert, extract, summarize, write, index, then commit processed hashes (P-98)."""
         if include_hidden is not None and not isinstance(include_hidden, bool):
             raise TypeError("include_hidden must be a bool or None")
         root_path = _root(root)
+        root_identity = _root_identity(root_path)
         with self._lock:
             if self._closed:
                 raise ArchivistError("engine is closed")
             self._drop_index()  # no ask may read the index while it changes
             vault = self.vault_dir(root_path)
             with self._vault_lock(vault):
+                _check_root_identity(root_path, root_identity)
                 if include_hidden is not None:
                     write_settings(root_path, include_hidden)
                     hidden = include_hidden
                 else:
                     hidden = read_settings(root_path)
-                return _Sync(self, root_path, vault, hidden).run()
+                return _Sync(self, root_path, root_identity, vault, hidden).run()
 
     # ask ----------------------------------------------------------------------------------
 
@@ -491,10 +661,11 @@ class Engine:
             raise TypeError("question must be a str")
         root_path = _root(root)
         not_found = Answer(summary="", claims=(), status="not_found")
-        with self._lock:
+        vault = self.vault_dir(root_path)
+        with self._lock, self._vault_read_lock(vault):
             if self._closed:
                 raise ArchivistError("engine is closed")
-            index_dir = self.vault_dir(root_path) / "index"
+            index_dir = vault / "index"
             if not question.strip() or not index_dir.is_dir():
                 return not_found
             components = self._get_components()
@@ -512,7 +683,8 @@ class Engine:
                 if failed or not attempt.draft.claims:
                     attempt = draft_attempt(
                         question, found.passages, group.answer,
-                        failed_claims=failed, extractive=extractive,
+                        failed_claims=failed, retry_no_claims=not attempt.draft.claims,
+                        extractive=extractive,
                     )
                     held, failed = _check_attempt(attempt, check)
             if not held:
@@ -521,13 +693,14 @@ class Engine:
             return Answer(summary=held[0].text, claims=tuple(held), status=status)
 
     def _ask_index(self, index_dir: Path, components: Components, profile: EmbeddingProfile) -> IndexStore:
+        marker = components.index_marker(index_dir) if components.index_marker else None
         if self._index is not None:
-            cached_dir, cached_profile, index = self._index
-            if cached_dir == index_dir and cached_profile == id(profile):
+            cached_dir, cached_profile, cached_marker, index = self._index
+            if cached_dir == index_dir and cached_profile is profile and cached_marker == marker:
                 return index
             self._drop_index()
         index = components.open_index(index_dir, profile)
-        self._index = (index_dir, id(profile), index)
+        self._index = (index_dir, profile, marker, index)
         return index
 
 
@@ -549,15 +722,22 @@ def _check_attempt(
 
 
 class _Sync:
-    def __init__(self, engine: Engine, root: Path, vault: Path, hidden: bool) -> None:
+    def __init__(
+        self, engine: Engine, root: Path, root_identity: tuple[int, int], vault: Path, hidden: bool,
+    ) -> None:
         self.engine = engine
         self.root = root
+        self.root_identity = root_identity
         self.vault = vault
         self.hidden = hidden
         self.issues: list[SyncIssue] = []
         self.processed: dict[str, str] = {}  # source -> hash of the content processed
         self.failed: set[str] = set()  # sources not to commit
         self.extracted: dict[str, str] = {}  # extracted file (note or companion) -> source
+        self.texts: dict[str, str] = {}  # exact raw text used for extraction/indexing
+        self.media_mtimes: dict[str, datetime] = {}
+        self.physical: dict[str, str] = {}
+        self.deleting: set[str] = set()
         self.repaired: list[str] = []
         self.now = engine._now() if engine._now is not None else datetime.now(UTC)
         self._summary_batch: contextlib.ExitStack | None = None
@@ -587,21 +767,71 @@ class _Sync:
             )
         return self._summary_model
 
+    def check_root(self) -> None:
+        _check_root_identity(self.root, self.root_identity)
+
+    def open_file(self, path: str) -> AbstractContextManager[BinaryIO]:
+        return _open_regular(self.root, _physical_path(path, self.physical), self.root_identity)
+
+    def read_text(self, path: str) -> str:
+        with self.open_file(path) as source:
+            return source.read().decode("utf-8")
+
+    def fail_subtree(self, folder: str) -> None:
+        self.failed.update(
+            path for path in set(self.processed) | self.deleting if _within(path, folder)
+        )
+
     # run -----------------------------------------------------------------------------------
 
     def run(self) -> SyncReport:
         state_path = self.vault / "state.json"
         result = scan(self.root, state_path=state_path, include_hidden=self.hidden)
         for error in result.errors:
-            self.issues.append(SyncIssue(path=error.path, step="scan", message=error.message))
-        if not result.stale:
-            commit_state(self.root, {}, state_path=state_path, include_hidden=self.hidden)
-            return self.report(result, committed=set(), deletions=False)
+            self.issue(error.path, "scan", error.message)
+        if self.issues:
+            # A scan error can hide a whole subtree. Don't treat its absence
+            # from the writer snapshot as a deletion in downstream stores.
+            return self.report(result, committed=set(), deleted=set())
+        if not result.stale and not _index_needs_repair(self.vault, self.engine._marker_reader()):
+            return self.report(result, committed=set(), deleted=set())
 
+        self.check_root()
         manifest = Manifest.load(self.root)
+        initial = writers.snapshot(self.root, manifest, include_hidden=self.hidden)
+        prior_hashes = _source_hashes(state_path)
+        self.deleting = set(result.deleted)
+        expected = (set(prior_hashes) | set(result.new) | set(result.changed)) - self.deleting
+        for path in sorted(expected.difference(initial.sources)):
+            self.issue(path, "read", "source unavailable after scanning")
+        if self.issues:
+            return self.report(result, committed=set(), deleted=set())
+
+        self.physical = dict(initial.physical_paths)
         store = FactStore.load(self.vault / "facts.json")
         old_results = store.results()
         old_state = store.writer_state
+        # Journal before conversion/writers: repairs may clear scan staleness
+        # even if the subsequent index update fails or the process stops.
+        try:
+            (self.vault / "index.pending").touch(exist_ok=False)
+        except FileExistsError:
+            pass
+        if not result.stale:
+            plan = writers.plan(initial, old_results, model="", state=old_state)
+            self.update_index(initial, manifest, plan, old_state)
+            return self.report(result, committed=set(), deleted=set())
+
+        original_sources = {result.file: self._fact_source(result.file, manifest) for result in old_results}
+        # Restore deleted sources to the comparison snapshot only. Their facts
+        # must be visible to the before side of the summarizer diff.
+        prior_snapshot = initial.model_copy(update={
+            "sources": tuple(sorted(set(initial.sources) | self.deleting)),
+        })
+        before = {
+            entity.identity: entity
+            for entity in writers.resolve_entities(prior_snapshot, old_results, state=old_state)
+        }
         deletions_ok = False
         try:
             for path in result.deleted:  # D102: their facts go now, pages rebuild below
@@ -616,21 +846,32 @@ class _Sync:
                 if (
                     entry is not None and entry.kind == "companion" and entry.sources
                     and _ext(entry.sources[0]) not in _TEXT
-                    and entry.sources[0] not in result.deleted
-                    and (self.root / entry.sources[0]).is_file()
+                    and entry.sources[0] in initial.sources
                 ):
                     todo.add(entry.sources[0])
             todo_sorted = sorted(todo)
 
             texts = [p for p in todo_sorted if _ext(p) in _TEXT]
             convert = [p for p in todo_sorted if _ext(p) not in _TEXT]
-            companions = self.convert(convert, manifest, set(result.missing))
+            if convert:
+                with tempfile.TemporaryDirectory(dir=self.vault, prefix="media-") as scratch:
+                    companions = self.convert(convert, manifest, set(result.missing), Path(scratch))
+            else:
+                companions = {}
             self.extract(texts, companions, store)
 
+            self.check_root()
             snap = writers.snapshot(self.root, manifest, include_hidden=self.hidden)
+            disappeared = set(initial.sources).difference(snap.sources)
+            for path in sorted(disappeared):
+                self.issue(path, "read", "source became unavailable during sync")
+            if disappeared:
+                store = FactStore.load(store.path)
+                return self.report(result, committed=set(), deleted=set())
+            self.physical = dict(snap.physical_paths)
             with contextlib.ExitStack() as batch:  # one summarizer batch for both (D41)
                 self._summary_batch = batch
-                statuses = self.entity_statuses(snap, old_results, old_state, store, manifest)
+                statuses = self.entity_statuses(snap, before, old_state, store, manifest)
                 summaries = self.folder_summaries(
                     snap, old_state, set(todo) | set(result.deleted)
                 )
@@ -639,49 +880,69 @@ class _Sync:
                 snap, store.results(), model=model, state=old_state,
                 statuses=statuses, summaries=summaries,
             )
+            self.check_root()
             report = writers.write(self.root, manifest, plan, store=store, now=self.now)
-            write_ok = self.write_problems(plan, report, snap, store)
+            self.write_problems(plan, report)
             self.repaired.extend(p for p in report.written if p in set(result.missing))
+            self.check_root()
             manifest.save()
             store.save()
-            index_ok = self.update_index(snap, manifest, plan, report)
+            index_ok = self.update_index(snap, manifest, plan, report.state)
             if not index_ok:
                 self.failed.update(self.processed)
-            deletions_ok = index_ok and write_ok
+            deletions_ok = index_ok
         finally:
+            pending_deletions = self.deleting & self.failed if deletions_ok else self.deleting
+            for old in old_results:
+                if original_sources[old.file] in pending_deletions:
+                    store.put(old)
+            self.check_root()
             manifest.save()
             store.save()
 
         commit: dict[str, str] = {
             path: digest for path, digest in self.processed.items() if path not in self.failed
         }
-        if deletions_ok:
-            for path in result.deleted:
-                commit.setdefault(path, "sha256:" + "0" * 64)  # gone: record is dropped
-        commit_state(self.root, commit, state_path=state_path, include_hidden=self.hidden)
-        return self.report(result, committed=set(commit), deletions=deletions_ok)
+        deleting = self.deleting - self.failed if deletions_ok else set()
+        self.check_root()
+        commit_state(
+            self.root, commit | dict.fromkeys(deleting, "sha256:" + "0" * 64),
+            state_path=state_path, include_hidden=self.hidden,
+        )
+        recorded = _source_hashes(state_path)
+        committed = {path for path, digest in commit.items() if recorded.get(path) == digest}
+        deleted = deleting - recorded.keys()
+        for path in sorted((commit.keys() - committed) | (deleting - deleted)):
+            self.issue(path, "read", "source changed during sync; sync again to process it")
+        return self.report(result, committed=committed, deleted=deleted)
 
-    def report(self, result: ScanResult, *, committed: set[str], deletions: bool) -> SyncReport:
+    def report(self, result: ScanResult, *, committed: set[str], deleted: set[str]) -> SyncReport:
         return SyncReport(
             created=tuple(p for p in result.new if p in committed),
             updated=tuple(p for p in result.changed if p in committed),
-            deleted=tuple(result.deleted) if deletions else (),
+            deleted=tuple(p for p in result.deleted if p in deleted),
             repaired=tuple(sorted(set(self.repaired))),
             errors=tuple(self.issues),
         )
 
     # conversion (D41 batches: audio, then images and scans) ------------------------------------
 
-    def convert(self, paths: list[str], manifest: Manifest, missing: set[str]) -> dict[str, str]:
-        """Convert sources and write their companions; returns {source: companion path}."""
-        if not paths:
-            return {}
+    def convert(
+        self, paths: list[str], manifest: Manifest, missing: set[str], scratch: Path,
+    ) -> dict[str, str]:
+        """Convert private snapshots; both passes of a scanned PDF use the same bytes."""
         from archivist.convert.pdf import convert_pdf
 
         converted: dict[str, Any] = {}
-        for path in paths:
+        staged: dict[str, Path] = {}
+        for i, path in enumerate(paths):
             try:
-                self.processed[path] = hash_file(self.root / path)
+                snapshot = scratch / f"{i}{_ext(path)}"
+                with self.open_file(path) as source, snapshot.open("xb") as output:
+                    self.media_mtimes[path] = _mtime(source)
+                    shutil.copyfileobj(source, output)
+                self.processed[path] = hash_file(snapshot)
+                staged[path] = snapshot
             except (ArchivistError, OSError) as exc:
                 self.issue(path, "read", exc)
 
@@ -695,7 +956,7 @@ class _Sync:
             with self.components.models.speech() as speech:
                 for path in audio:
                     try:
-                        converted[path] = convert_audio(self.root / path, speech)
+                        converted[path] = convert_audio(staged[path], speech)
                     except Exception as exc:  # noqa: BLE001 - filtered by guard
                         self.guard(exc)
                         self.issue(path, "convert", exc)
@@ -703,7 +964,7 @@ class _Sync:
         pdfs = ready(_PDF)
         for path in pdfs:  # text pass first: it routes pages to the vision model (P-98)
             try:
-                converted[path] = convert_pdf(self.root / path)
+                converted[path] = convert_pdf(staged[path])
             except Exception as exc:  # noqa: BLE001
                 self.guard(exc)
                 self.issue(path, "convert", exc)
@@ -716,14 +977,14 @@ class _Sync:
             with self.components.models.vision() as vision:
                 for path in images:
                     try:
-                        converted[path] = convert_image(self.root / path, vision)
+                        converted[path] = convert_image(staged[path], vision)
                     except Exception as exc:  # noqa: BLE001
                         self.guard(exc)
                         self.issue(path, "convert", exc)
                 for path in scanned:
                     try:
                         converted[path] = fill_scanned_pages(
-                            self.root / path, converted[path], vision, dpi=self.components.scan_dpi
+                            staged[path], converted[path], vision, dpi=self.components.scan_dpi
                         )
                     except Exception as exc:  # noqa: BLE001
                         del converted[path]
@@ -746,12 +1007,14 @@ class _Sync:
                 ),
                 f"{path}.md",
             )
+            self.check_root()
             try:
                 actual = write_generated(
                     self.root, manifest, path=requested, kind="companion",
                     title=path.rsplit("/", 1)[-1], body=text.body, model=text.model,
                     sources=(path,), source_hash=self.processed[path], extra=extra,
                     generated=self.now,
+                    existing_parent=self.physical.get(_parent(path), _parent(path)),
                 )
             except EditedFileError:
                 self.issue(path, "convert", f"companion {requested} has your corrections; kept as is")
@@ -769,19 +1032,22 @@ class _Sync:
     def extract(self, texts: list[str], companions: dict[str, str], store: FactStore) -> None:
         jobs: list[tuple[str, str, ExtractionSource]] = []  # (source, file, input)
         for path in texts:
-            file = self.root / path
             try:
-                data = file.read_bytes()
+                with self.open_file(path) as file:
+                    data = file.read()
+                    mtime = _mtime(file)
                 self.processed[path] = _sha(data)
                 text = data.decode("utf-8")
-                date = choose_date(_frontmatter(text), path, mtime=_mtime(file))
+                self.texts[path] = text
+                date = choose_date(_frontmatter(text), path, mtime=mtime)
                 jobs.append((path, path, _extraction_source(path, text, "markdown", date)))
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 self.issue(path, "read", exc)
         for source, companion in sorted(companions.items()):
             try:
-                text = (self.root / companion).read_text(encoding="utf-8")
-                date = choose_date({}, source, mtime=_mtime(self.root / source))
+                text = self.read_text(companion)
+                self.texts[companion] = text
+                date = choose_date({}, source, mtime=self.media_mtimes[source])
                 jobs.append(
                     (source, companion, _extraction_source(companion, text, _marker_kind(source), date))
                 )
@@ -812,10 +1078,9 @@ class _Sync:
         return file
 
     def entity_statuses(
-        self, snap: writers.VaultSnapshot, old_results: tuple[ExtractionResult, ...],
-        old_state: Any, store: FactStore, manifest: Manifest,
+        self, snap: writers.VaultSnapshot, before: Mapping[str, writers.ResolvedEntity],
+        old_state: WriterState, store: FactStore, manifest: Manifest,
     ) -> dict[str, str]:
-        before = {e.identity: e for e in writers.resolve_entities(snap, old_results, state=old_state)}
         after = writers.resolve_entities(snap, store.results(), state=old_state)
         changed = [
             e for e in after
@@ -835,15 +1100,16 @@ class _Sync:
                 )
             except Exception as exc:  # noqa: BLE001
                 self.guard(exc)
+                previous = before[entity.identity].facts if entity.identity in before else ()
                 sources = {
-                    self._fact_source(f.source.file, manifest) for f in entity.facts
-                } & set(self.processed)
+                    self._fact_source(f.source.file, manifest) for f in (*entity.facts, *previous)
+                }
                 self.issue(entity.name, "summarize", exc)
-                self.failed.update(sources)
+                self.failed.update(sources & (self.processed.keys() | self.deleting))
         return statuses
 
     def folder_summaries(
-        self, snap: writers.VaultSnapshot, old_state: Any, touched: set[str]
+        self, snap: writers.VaultSnapshot, old_state: WriterState, touched: set[str]
     ) -> list[writers.FolderSummary]:
         saved = {f.folder: f for f in old_state.folders}
         folders = set(snap.folders)
@@ -872,16 +1138,23 @@ class _Sync:
         order = sorted(changed, key=lambda f: (-_depth(f), f))
         for folder in order:
             items: list[SummaryItem] = []
+            read_failed = False
             for source in sorted(by_folder.get(folder, ())):
                 if _ext(source) in _TEXT:
                     try:
-                        text = (self.root / source).read_text(encoding="utf-8")
-                    except (OSError, UnicodeDecodeError):
-                        continue
+                        text = self.texts[source] if source in self.texts else self.read_text(source)
+                    except (OSError, UnicodeDecodeError) as exc:
+                        if source not in self.failed:
+                            self.issue(source, "read", exc)
+                        self.fail_subtree(folder)
+                        read_failed = True
+                        break
                 else:
                     text = companion_bodies.get(source, "")
                 if text.strip():
                     items.append(SummaryItem(path=source, text=text))
+            if read_failed:
+                continue  # keep the previous summary instead of summarizing missing evidence
             for child in sorted(children.get(folder, ())):
                 summary = done[child].text if child in done else (
                     saved[child].summary if child in saved else ""
@@ -891,14 +1164,13 @@ class _Sync:
             if not items:
                 summary = writers.FolderSummary(folder=folder, text="", model=model_id)
             else:
+                model = self.summary_model()
                 try:
-                    text = summarize_folder(folder, items, self.summary_model())
+                    text = summarize_folder(folder, items, model)
                 except Exception as exc:  # noqa: BLE001
                     self.guard(exc)
                     self.issue(folder, "summarize", exc)
-                    self.failed.update(
-                        s for s in by_folder.get(folder, ()) if s in self.processed
-                    )
+                    self.fail_subtree(folder)
                     continue  # the saved summary stays
                 summary = writers.FolderSummary(folder=folder, text=_one_line(text), model=model_id)
             done[folder] = summary
@@ -907,35 +1179,28 @@ class _Sync:
 
     # writers ----------------------------------------------------------------------------------------
 
-    def write_problems(
-        self, plan: writers.WriterPlan, report: writers.WriteReport,
-        snap: writers.VaultSnapshot, store: FactStore,
-    ) -> bool:
-        """Report write errors; returns False when one can't be tied to a single source."""
+    def write_problems(self, plan: writers.WriterPlan, report: writers.WriteReport) -> None:
+        """A failed folder output affects its descendants, including deleted sources."""
         by_path = {f.requested_path: f for f in plan.files}
-        ok = True
         for problem in report.errors:
             self.issues.append(SyncIssue(path=problem.path, step="write", message=problem.message))
             planned = by_path.get(problem.path)
             if planned is not None and planned.kind == "companion" and planned.sources:
                 self.failed.add(planned.sources[0])
             elif planned is not None and planned.kind == "folder_summary" and planned.sources:
-                folder = planned.sources[0]
-                self.failed.update(p for p in self.processed if _parent(p) == folder)
+                self.fail_subtree(planned.sources[0])
             else:
-                ok = False
-                self.failed.update(self.processed)
-        return ok
+                self.fail_subtree("")
 
     # index ----------------------------------------------------------------------------------------------
 
     def documents(
         self, snap: writers.VaultSnapshot, manifest: Manifest,
-        plan: writers.WriterPlan, report: writers.WriteReport,
+        plan: writers.WriterPlan, state: WriterState,
     ) -> tuple[dict[str, IndexDocument], set[str]]:
-        """Every indexable file (S-11) as an IndexDocument, plus files that couldn't be read."""
-        folder_lines = {f.folder: _one_line(f.summary) for f in report.state.folders}
-        entity_paths = {e.identity: e.path for e in report.state.entities}
+        """Every indexable file (S-11) as an IndexDocument, plus files to retain."""
+        folder_lines = {f.folder: _one_line(f.summary) for f in state.folders}
+        entity_paths = {e.identity: e.path for e in state.entities}
         links = {f.identity: f.links for f in plan.files}
         sources = set(snap.sources)
         docs: dict[str, IndexDocument] = {}
@@ -947,14 +1212,15 @@ class _Sync:
             )
 
         def add(file: str, **fields: Any) -> None:
-            path = self.root / file
+            source = fields.get("source_file") or file
+            if source in self.failed and fields["kind"] in {"note", "companion"}:
+                unreadable.add(file)
+                return
             try:
-                if path.is_symlink() or not path.is_file():
-                    return
-                text = path.read_text(encoding="utf-8")
+                text = self.texts[file] if file in self.texts else self.read_text(file)
             except (OSError, UnicodeDecodeError) as exc:
                 unreadable.add(file)
-                self.issue(fields.get("source_file") or file, "index", exc)
+                self.issue(source, "index", exc)
                 return
             docs[file] = IndexDocument(
                 file=file, text=text, folder_summary=folder_lines.get(_parent(file), ""), **fields
@@ -977,53 +1243,74 @@ class _Sync:
 
     def update_index(
         self, snap: writers.VaultSnapshot, manifest: Manifest,
-        plan: writers.WriterPlan, report: writers.WriteReport,
+        plan: writers.WriterPlan, state: WriterState,
     ) -> bool:
         index_dir = self.vault / "index"
-        record_path = self.vault / "indexed.json"
-        record: dict[str, str] = {}
-        if index_dir.is_dir() and record_path.is_file():
-            try:
-                data = json.loads(record_path.read_text(encoding="utf-8"))
-                if data.get("version") == _RECORD_VERSION and isinstance(data.get("files"), dict):
-                    record = {str(k): str(v) for k, v in data["files"].items()}
-            except (OSError, ValueError):
-                record = {}
-        docs, unreadable = self.documents(snap, manifest, plan, report)
+        try:
+            reader = self.engine._marker_reader()
+            marker = reader(index_dir) if reader else None
+        except (ArchivistError, OSError, ValueError) as exc:
+            self.guard(exc)
+            self.issue("", "index", exc)
+            return False
+        record = _read_index_record(self.vault)
+        index_exists = index_dir.is_dir()
+        trusted = record is not None and record.marker == marker and (index_exists or not record.files)
+        previous = record.files if trusted else {}
+        rebuild = index_exists and not trusted
+        docs, unreadable = self.documents(snap, manifest, plan, state)
         digests = {f: _sha(d.model_dump_json().encode("utf-8")) for f, d in docs.items()}
-        for file in unreadable:  # keep what the index holds for it
-            if file in record:
-                digests[file] = record[file]
-        changed = [docs[f] for f in sorted(docs) if record.get(f) != digests[f]]
-        deleted = sorted(f for f in record if f not in digests)
-        if changed or deleted:
+        for file in unreadable & previous.keys():  # retain unprocessed documents
+            digests[file] = previous[file]
+        changed = [docs[f] for f in sorted(docs) if previous.get(f) != digests[f]]
+        deleted = sorted(previous.keys() - digests.keys())
+        if rebuild or changed or deleted:
             components = self.components
-            try:
-                with components.models.embedding() as profile:
-                    try:
-                        index = components.open_index(index_dir, profile)
-                    except IndexCompatibilityError:
-                        self._wipe(index_dir)
-                        changed, deleted = [docs[f] for f in sorted(docs)], []
-                        index = components.open_index(index_dir, profile)
-                    try:
-                        index.update(changed, deleted)
-                    finally:
-                        index.close()
-            except Exception as exc:  # noqa: BLE001
-                self.guard(exc)
-                self.issues.append(SyncIssue(path="", step="index", message=str(exc)[:500]))
-                return False
-        self.vault.mkdir(parents=True, exist_ok=True)
-        temp = record_path.with_name(f".indexed.{uuid.uuid4().hex}.tmp")
-        temp.write_text(
-            json.dumps({"version": _RECORD_VERSION, "files": digests}, sort_keys=True), encoding="utf-8"
-        )
-        os.replace(temp, record_path)
+            if (components.index_marker is None and not index_dir.exists()
+                    and not index_dir.is_symlink()):
+                # An injected store may create its directory before the first
+                # publication succeeds. Record every possible file before
+                # opening it so a retry can safely upsert or delete each one.
+                # An empty digest means its content is not yet confirmed.
+                try:
+                    _save_index_record(self.vault, _IndexRecord(None, dict.fromkeys(docs, "")))
+                except OSError as exc:
+                    self.issue("", "index", exc)
+                    return False
+            with components.models.embedding() as profile:
+                try:
+                    index = None
+                    if not rebuild:
+                        try:
+                            index = components.open_index(index_dir, profile)
+                        except IndexCompatibilityError:
+                            rebuild = True
+                    if rebuild:
+                        if unreadable:
+                            raise ArchivistError("cannot rebuild the index without all its sources")
+                        if components.rebuild_index is None:
+                            raise ArchivistError("index needs an atomic rebuild but none is available")
+                        components.rebuild_index(
+                            index_dir, profile, [docs[file] for file in sorted(docs)],
+                            expected_marker=marker,
+                        )
+                    else:
+                        assert index is not None
+                        try:
+                            index.update(changed, deleted)
+                        finally:
+                            index.close()
+                    if components.index_marker is not None:
+                        marker = components.index_marker(index_dir)
+                except (ArchivistError, OSError, ValueError) as exc:
+                    self.guard(exc)
+                    self.issue("", "index", exc)
+                    return False
+        try:
+            _save_index_record(self.vault, _IndexRecord(marker, digests))
+            if not unreadable:
+                (self.vault / "index.pending").unlink(missing_ok=True)
+        except OSError as exc:
+            self.issue("", "index", exc)
+            return False
         return True
-
-    def _wipe(self, index_dir: Path) -> None:
-        resolved = index_dir.resolve()
-        if resolved.parent != self.vault.resolve() or resolved.name != "index":
-            raise ArchivistError(f"refusing to remove unexpected index path {index_dir}")
-        shutil.rmtree(resolved, ignore_errors=True)

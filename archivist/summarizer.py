@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from archivist.answer import AnswerModel
 from archivist.errors import ArchivistError
+from archivist.runtime import ModelRuntimeError
 from archivist.types import Entity, Fact
 
 __all__ = ["SummaryItem", "SummaryModel", "summarize_folder", "summarize_entity"]
@@ -146,6 +147,8 @@ def _summarize(
                 else:
                     hi = size - 1
             break  # Do not skip an oversized item to use lower-priority evidence.
+    except ModelRuntimeError:
+        raise
     except Exception as exc:
         raise ArchivistError("Summary model could not count messages") from exc
 
@@ -159,6 +162,8 @@ def _summarize(
     }
     try:
         report = model.complete_json(system, fitted, schema=schema, max_tokens=_RESPONSE_TOKENS)
+    except ModelRuntimeError:
+        raise
     except Exception as exc:
         raise ArchivistError("Summary model completion failed") from exc
     return _decode(report)

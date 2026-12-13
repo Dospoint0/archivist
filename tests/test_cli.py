@@ -50,6 +50,7 @@ def test_status_stale_then_up_to_date(env):
     assert not (root / ".archivist").exists()
     sync = run("sync", root)
     assert sync.exit_code == 0, sync.stderr
+    assert 'Index out of date: 5 new, 0 changed, 0 deleted. Run "archivist sync".' in sync.stderr
     assert sync.stdout.strip() == "Synced: 5 new, 0 changed, 0 deleted, 0 repaired."
     status = run("status")  # last used root
     assert status.exit_code == 0, status.output
@@ -75,6 +76,9 @@ def test_runtime_error_exit_1(env):
     env["models"] = FakeModels(broken={"embedding"})
     result = run("sync", env["root"])
     assert result.exit_code == 1
+    assert "Error: embedding model failed to load" in result.stderr
+    assert result.stdout == ""
+    assert env["models"].closed
 
 
 def test_underscore_warning_on_first_sync_and_status(env):

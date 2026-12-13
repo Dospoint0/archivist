@@ -165,7 +165,7 @@ def status(root: Annotated[Optional[str], typer.Argument(help="Notes folder (def
     try:
         with make_engine() as engine:
             result = engine.status(path)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     scan = result.scan
@@ -212,11 +212,13 @@ def sync(
         with make_engine() as engine:
             first = not engine.has_synced(path)
             before = engine.status(path)
+            if before.scan.stale:
+                _err(_stale_line(before.scan))
             if first and before.underscore_names:
                 _err(_underscore_warning(before.underscore_names))
             _err(f"Syncing {path} …")
             report = engine.sync(path, include_hidden=include_hidden)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     typer.echo(
@@ -251,7 +253,7 @@ def ask(
             if state.scan.stale:
                 _err(_stale_line(state.scan))
             answer = engine.ask(path, question)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     typer.echo(answer.model_dump_json() if as_json else _render(answer))
@@ -280,7 +282,7 @@ def chat(root: Annotated[Optional[str], typer.Argument(help="Notes folder (defau
                     continue
                 typer.echo(_render(engine.ask(path, question)))
                 typer.echo("")
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
 
 
@@ -295,7 +297,7 @@ def probe(
     try:
         hardware = catalog.probe_hardware()
         result = catalog.select_models(catalog.load_catalog(), hardware)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     typer.echo(f"NVIDIA: {hardware.nvidia_status}" + (f" ({hardware.nvidia_detail})" if hardware.nvidia_detail else ""))
     if hardware.driver_version:

@@ -61,6 +61,8 @@ class Components:
     models: ModelSet                                   # all model access
     open_index: Callable[[Path, EmbeddingProfile], IndexStore] = <lazy archivist.index.open_index>
     scan_dpi: int                                      # render DPI for scanned PDF pages (D67 benchmark)
+    index_marker: Callable[[Path], str | None] | None = None
+    rebuild_index: IndexRebuilder | None = None         # complete atomic snapshot, expected_marker kwarg
 
 @dataclass(frozen=True)
 class AskModels:                                       # the resident ask group (D70, D76)
@@ -82,6 +84,8 @@ class ModelSet(Protocol):                              # fakes implement this
 class IndexStore(Protocol):                            # VaultIndex surface the engine uses
     update(changed, deleted); hybrid(question, *, limit); neighbors(files); chunks_for(files); close()
 ```
+
+The built-in txtai seam supplies both marker and atomic rebuild functions. A marker identifies exactly which generation the Engine cached and verifies the index/document sidecar pair. Rebuild compares the previously observed marker under the writer lock and leaves the old generation readable on failure. Custom indexes may omit these functions; Engine will not wipe an unknown or incompatible store to emulate atomic rebuild.
 
 Each context is one D41 batch: the engine enters `speech`, `vision`, `extraction`, `summarizer`, `embedding` one at a time, in that order, and only when that batch has work. A fake `ModelSet` can record the order of borrows, and fake models return canned JSON / vectors / scores, so full sync and ask flows run without models. `open_index` may be the real txtai `open_index` with a fake embedding profile, or a fake store.
 

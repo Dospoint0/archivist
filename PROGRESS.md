@@ -19,7 +19,7 @@ Updated by the lead agent after each module passes.
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
-| CLI and engine | written (fake components), 35 unit tests pass; hidden tests + review pending | Claude | 1 | Real model wiring (runtime handles → role adapters) not yet specified; scan DPI awaits benchmark |
+| CLI and engine | hidden 35/35; reviewed; sync, retry, and atomic index safety fixes | Claude, subagents | 3 | Real model assembly/explicit setup and D58 integration pending; scan DPI awaits benchmark |
 | Integration tests | offline contract and black-box tests in progress | subagent | 1 | Real-model runs tracked separately |
 | Evaluation set | verified 25 chapters, 80 questions and 192 entity labels; real scoring pending | subagents | 2 | D85 texts, label checks, and media provenance in `tests/fixtures/evaluation/README.md` |
 
