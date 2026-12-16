@@ -1342,7 +1342,9 @@ def _placement_problem(model_log: str, vision_log: str, index: int, *, native: b
             return f"no {requested} {category} buffer placement evidence"
         if category in ("KV", "RS") and requested in active:
             cache_reported = True
-    if native and not cache_reported:
+    if native and not cache_reported and not re.search(r"causal_attn\s*=\s*0\b", model_log):
+        # A non-causal encoder (BERT-style embedder or cross-encoder) allocates no
+        # KV/state cache at all, so there is nothing whose placement could be checked.
         return f"no {requested} KV/state buffer placement evidence"
     devices = re.findall(r"using device (CUDA\d+)\b", model_log)
     if any(device != requested for device in devices):
