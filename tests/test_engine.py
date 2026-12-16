@@ -602,6 +602,90 @@ def test_deleted_latest_mention_triggers_entity_summary(tmp_path):
 # --- ask -----------------------------------------------------------------------------------
 
 
+# --- D58 corrections -----------------------------------------------------------------------------
+
+
+def replace_in(path, old, new):
+    text = path.read_text(encoding="utf-8")
+    assert old in text, text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_corrected_status_is_accepted_and_scan_becomes_clean(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    page = root / "_Grimble.md"
+    replace_in(page, "**Status:** A short summary of these notes.", "**Status:** Retired innkeeper.")
+    edited = page.read_text(encoding="utf-8")
+    assert engine.status(root).scan.stale is True
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert page.read_text(encoding="utf-8") == edited
+    assert engine.status(root).scan.stale is False, "the accepted edit is acknowledged"
+
+
+def test_deleted_mention_is_excluded_from_later_extraction(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    page = root / "_Grimble.md"
+    text = page.read_text(encoding="utf-8")
+    page.write_text(
+        "\n".join(line for line in text.split("\n") if "lantern quest" not in line), encoding="utf-8",
+    )
+    assert engine.sync(root).errors == ()
+    note = root / "campaign" / "session1.md"
+    note.write_text(note.read_text(encoding="utf-8") + "\nSmaug watched.\n", encoding="utf-8")
+    models.extraction_model.requests.clear()
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.updated == ("campaign/session1.md",)
+    (request,) = models.extraction_model.requests
+    assert request["exclude"], "the removal reaches extraction as a source-scoped exclusion (S-3)"
+    page_text = page.read_text(encoding="utf-8")
+    assert "lantern quest" not in page_text, page_text
+    assert "lore.pdf" in page_text, "unrelated mentions stay"
+
+
+def test_companion_edit_and_media_change_in_one_sync(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    companion = root / "campaign" / "map.png.md"
+    replace_in(companion, "keeps a blue lantern.", "keeps a red lantern.")
+    from PIL import Image
+
+    Image.new("RGB", (32, 32), "black").save(root / "campaign" / "map.png")
+    models.vision_model.text = "Grimble sold the blue lantern."
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.updated == ("campaign/map.png",)
+    text = companion.read_text(encoding="utf-8")
+    assert "Grimble sold the blue lantern." in text and "red lantern" not in text, (
+        "S-8: a changed source regenerates the transcription"
+    )
+    assert engine.status(root).scan.stale is False
+
+
+def test_untrusted_edit_is_kept_and_reported(tmp_path, monkeypatch):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    from archivist.scan import Manifest
+
+    manifest = Manifest.load(root)  # simulate a page written before D58 baselines existed
+    entry = manifest.get("_Grimble.md")
+    manifest.record(entry.model_copy(update={"correction": None}))
+    manifest.save()
+    page = root / "_Grimble.md"
+    replace_in(page, "A short summary of these notes.", "Retired.")
+    edited = page.read_text(encoding="utf-8")
+    report = engine.sync(root)
+    assert page.read_text(encoding="utf-8") == edited
+    assert any(e.path == "_Grimble.md" and "baseline" in e.message for e in report.errors), report.errors
+
+
 def synced(tmp_path, models):
     root = make_vault(tmp_path / "vault")
     engine, _ = make(tmp_path, models)

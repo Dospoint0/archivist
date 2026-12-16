@@ -14,12 +14,12 @@ Updated by the lead agent after each module passes.
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
 | Summarizer | hidden 38/38 (fake model); reviewed; fix applied (P-131) | Codex, Claude | 2 | |
-| Writers | phase 1 reviewed and fixed; hidden 59/59 (generated helper 496/496) | Claude, subagents | 4 | D58 phase 2 persistence/parser exists; Writers/Engine wiring pending |
+| Writers | phase 1 reviewed and fixed; phase 2 (D58 reconciliation) implemented, unit-tested and wired into Engine; hidden 59/59 (generated helper 496/496) | Claude, subagents | 5 | Phase 2 not yet independently reviewed; no hidden tests for phase 2 |
 | Index | hidden 70/70; review fixes applied; 133 Index/Search unit tests | Claude, subagents | 4 | Durable generation/CAS rebuild; actual txtai 9.15.0 pinned; model-backed retrieval benchmark pending |
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
-| CLI and engine | hidden 35/35; reviewed; sync, retry, and atomic index safety fixes | Claude, subagents | 3 | Real model assembly/explicit setup and D58 integration pending; scan DPI awaits benchmark |
+| CLI and engine | hidden 35/35; reviewed; sync, retry, and atomic index safety fixes; D58 corrections wired | Claude, subagents | 4 | Real model assembly/explicit setup pending; scan DPI awaits benchmark |
 | Integration tests | 3/3 with the opt-in verified LibriVox inputs | subagents | 2 | Real Engine/CLI/txtai/PDF/PyAV, injected models. Media builder preserves reference chapter bytes. |
 | Evaluation set | verified 25 chapters, 80 questions and 192 entity labels; real scoring pending | subagents | 2 | D85 texts, label checks, and media provenance in `tests/fixtures/evaluation/README.md` |
 
@@ -35,7 +35,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Queued fixes
 
-- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. Remaining: D58 corrections integration and safe end-to-end commit of existing POSIX source names containing literal backslash or a Windows-drive-like prefix.
+- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, pending review). Remaining: safe end-to-end commit of existing POSIX source names containing literal backslash or a Windows-drive-like prefix.
 
 - **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly still needs to call the one-time bootstrap with its app-data cache directory.
 

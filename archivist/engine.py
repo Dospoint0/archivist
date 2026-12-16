@@ -31,7 +31,7 @@ from archivist.answer import AnswerModel, DraftAttempt, draft_attempt
 from archivist.errors import ArchivistError, EditedFileError, IndexCompatibilityError
 from archivist.extraction import ExtractionModel, ExtractionSource, SourceSpan, choose_date, extract_entities
 from archivist.facts import FactStore, WriterState
-from archivist.generated import write_generated
+from archivist.generated import render_generated, write_generated
 from archivist.index import EmbeddingProfile, IndexDocument, IndexHit, _spans
 from archivist.scan import Manifest, ScanResult, commit_state, hash_file, scan
 from archivist.search import Ranker, search
@@ -723,6 +723,9 @@ class _Sync:
         self.now = engine._now() if engine._now is not None else datetime.now(UTC)
         self._summary_batch: contextlib.ExitStack | None = None
         self._summary_model: SummaryModel | None = None
+        self.corrections: writers.CorrectionRead | None = None  # D58, read once per sync
+        self.deferred: dict[str, writers.CompanionInfo] = {}  # companion path -> new conversion
+        self.deferred_texts: dict[str, str] = {}  # companion path -> rendered text to extract
 
     # helpers -----------------------------------------------------------------------------
 
@@ -792,6 +795,12 @@ class _Sync:
         store = FactStore.load(self.vault / "facts.json")
         old_results = store.results()
         old_state = store.writer_state
+        # D58: read user corrections once, before conversion or extraction can change outputs.
+        self.corrections = writers.read_corrections(
+            self.root, manifest, results=old_results, state=old_state,
+        )
+        for problem in self.corrections.issues:
+            self.issues.append(SyncIssue(path=problem.path, step="write", message=problem.message[:500]))
         # Journal before conversion/writers: repairs may clear scan staleness
         # even if the subsequent index update fails or the process stops.
         try:
@@ -811,7 +820,9 @@ class _Sync:
         })
         before = {
             entity.identity: entity
-            for entity in writers.resolve_entities(prior_snapshot, old_results, state=old_state)
+            for entity in writers.resolve_entities(
+                prior_snapshot, old_results, state=old_state, corrections=self.corrections,
+            )
         }
         deletions_ok = False
         try:
@@ -860,11 +871,15 @@ class _Sync:
             plan = writers.plan(
                 snap, store.results(), model=model, state=old_state,
                 statuses=statuses, summaries=summaries,
+                corrections=self.corrections, converted=tuple(self.deferred.values()),
             )
             self.check_root()
-            report = writers.write(self.root, manifest, plan, store=store, now=self.now)
+            report = writers.write(
+                self.root, manifest, plan, store=store, now=self.now, corrections=self.corrections,
+            )
             self.write_problems(plan, report)
             self.repaired.extend(p for p in report.written if p in set(result.missing))
+            self.repaired.extend(repair.path for repair in report.repairs)  # S-8
             self.check_root()
             manifest.save()
             store.save()
@@ -988,6 +1003,9 @@ class _Sync:
                 ),
                 f"{path}.md",
             )
+            if self.defer_corrected(path, requested, text, extra):
+                written[path] = requested
+                continue
             self.check_root()
             try:
                 actual = write_generated(
@@ -1008,6 +1026,32 @@ class _Sync:
                 self.repaired.append(actual)
         return written
 
+    def defer_corrected(
+        self, source: str, companion: str, text: Any, extra: Mapping[str, str | tuple[str, ...]],
+    ) -> bool:
+        """Hand a new conversion of a user-corrected companion to Writers instead of writing it.
+
+        In: the media source, its companion path, the converter output and header extras.
+        Out: True when deferred (Writers publishes it at the accepted edit's exact hash).
+        Why: D58 — only Writers may replace a corrected file, and only with its observation.
+        """
+        corrections = self.corrections
+        if corrections is None or corrections.authorization(companion) is None:
+            return False
+        if not any(item.path == companion and item.companion is not None for item in corrections.edits):
+            return False  # no trusted companion baseline: the normal edited-file path reports it
+        title = source.rsplit("/", 1)[-1]
+        info = writers.CompanionInfo(
+            path=companion, source=source, source_hash=self.processed[source], model=text.model,
+            title=title, body=text.body, extra=tuple(extra.items()),
+        )
+        self.deferred[companion] = info
+        self.deferred_texts[companion] = render_generated(
+            kind="companion", title=title, body=text.body, model=text.model, generated=self.now,
+            source=title, source_hash=info.source_hash, extra=extra,
+        )
+        return True
+
     # extraction ---------------------------------------------------------------------------------
 
     def extract(self, texts: list[str], companions: dict[str, str], store: FactStore) -> None:
@@ -1026,7 +1070,7 @@ class _Sync:
                 self.issue(path, "read", exc)
         for source, companion in sorted(companions.items()):
             try:
-                text = self.read_text(companion)
+                text = self.deferred_texts.get(companion) or self.read_text(companion)
                 self.texts[companion] = text
                 date = choose_date({}, source, mtime=self.media_mtimes[source])
                 jobs.append(
@@ -1040,7 +1084,8 @@ class _Sync:
             for source, file, job in jobs:
                 try:
                     if job.spans:
-                        result = extract_entities(job, model)
+                        exclude = self.corrections.exclusions(file) if self.corrections else ()
+                        result = extract_entities(job, model, exclude=exclude)
                     else:
                         result = ExtractionResult(file=file, entities=(), facts=())
                 except Exception as exc:  # noqa: BLE001
@@ -1062,7 +1107,9 @@ class _Sync:
         self, snap: writers.VaultSnapshot, before: Mapping[str, writers.ResolvedEntity],
         old_state: WriterState, store: FactStore, manifest: Manifest,
     ) -> dict[str, str]:
-        after = writers.resolve_entities(snap, store.results(), state=old_state)
+        after = writers.resolve_entities(
+            snap, store.results(), state=old_state, corrections=self.corrections,
+        )
         changed = [
             e for e in after
             if e.identity not in before
@@ -1105,6 +1152,7 @@ class _Sync:
         if not changed:
             return []
         companion_bodies = {c.source: c.body for c in snap.companions}
+        companion_bodies.update({c.source: c.body for c in self.deferred.values()})
         by_folder: dict[str, list[str]] = {}
         for source in snap.sources:
             by_folder.setdefault(_parent(source), []).append(source)
@@ -1163,8 +1211,10 @@ class _Sync:
     def write_problems(self, plan: writers.WriterPlan, report: writers.WriteReport) -> None:
         """A failed folder output affects its descendants, including deleted sources."""
         by_path = {f.requested_path: f for f in plan.files}
+        reported = {issue.path for issue in self.issues if issue.step == "write"}  # D58 read issues
         for problem in report.errors:
-            self.issues.append(SyncIssue(path=problem.path, step="write", message=problem.message))
+            if problem.path not in reported:
+                self.issues.append(SyncIssue(path=problem.path, step="write", message=problem.message))
             planned = by_path.get(problem.path)
             if planned is not None and planned.kind == "companion" and planned.sources:
                 self.failed.add(planned.sources[0])
