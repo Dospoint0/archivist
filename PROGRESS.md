@@ -14,7 +14,7 @@ Updated by the lead agent after each module passes.
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
 | Summarizer | hidden 38/38 (fake model); reviewed; fix applied (P-131) | Codex, Claude | 2 | |
-| Writers | phase 1 reviewed and fixed; phase 2 (D58 reconciliation) implemented, unit-tested and wired into Engine; hidden 59/59 (generated helper 496/496) | Claude, subagents | 5 | Phase 2 not yet independently reviewed; no hidden tests for phase 2 |
+| Writers | phase 1 reviewed and fixed; phase 2 (D58 reconciliation) implemented, wired into Engine, independently reviewed, review fixes applied; hidden 59/59 + corrections 30/30 (generated helper 496/496) | Claude, subagents | 6 | Open review note: a converter rewrite of an unedited companion keeps the old correction baseline; if Writers then fails for it, the next user edit is reported as untrusted (safe, needs a revert). |
 | Index | hidden 70/70; review fixes applied; 133 Index/Search unit tests | Claude, subagents | 4 | Durable generation/CAS rebuild; actual txtai 9.15.0 pinned; model-backed retrieval benchmark pending |
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
@@ -35,7 +35,7 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Queued fixes
 
-- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, pending review). POSIX source names containing a literal backslash or a Windows-drive-like prefix now sync, correct and delete end to end.
+- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, reviewed). POSIX source names containing a literal backslash or a Windows-drive-like prefix now sync, correct and delete end to end.
 
 - **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly initializes the index runtime with `<app-data>/cache/torch` before first index use.
 

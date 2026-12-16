@@ -686,6 +686,74 @@ def test_untrusted_edit_is_kept_and_reported(tmp_path, monkeypatch):
     assert any(e.path == "_Grimble.md" and "baseline" in e.message for e in report.errors), report.errors
 
 
+def test_blocked_companion_edit_keeps_unrelated_replacements(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    summary = root / "campaign" / "campaign.md"
+    replace_in(summary, "A short summary of these notes.", "My own campaign summary.")
+    replace_in(root / "_Grimble.md", "**Status:** A short summary of these notes.", "**Status:** Retired.")
+    assert engine.sync(root).errors == ()
+    replace_in(root / "campaign" / "map.png.md", "[[_Grimble|Grimble]]", "[[_Grimble|Grimbo]]")
+    report = engine.sync(root)
+    assert [e.path for e in report.errors] == ["campaign/map.png.md"], report.errors
+    assert "My own campaign summary." in summary.read_text(encoding="utf-8")
+    assert "**Status:** Retired." in (root / "_Grimble.md").read_text(encoding="utf-8")
+    engine.sync(root)
+    assert "My own campaign summary." in summary.read_text(encoding="utf-8"), "replacement still stored"
+
+
+def test_repair_only_edit_does_not_block_page_retirement(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    page = root / "_Fairnilee.md"
+    page.write_bytes(page.read_bytes().replace(b"\n", b"\r\n"))
+    (root / "lore.pdf").unlink()
+    report = engine.sync(root)
+    assert (report.deleted, report.errors) == (("lore.pdf",), ())
+    assert not page.exists()
+    assert engine.status(root).scan.stale is False
+
+
+def test_blocked_companion_and_media_change_report_one_issue(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    replace_in(root / "campaign" / "map.png.md", "[[_Grimble|Grimble]]", "[[_Grimble|Grimbo]]")
+    from PIL import Image
+
+    Image.new("RGB", (32, 32), "black").save(root / "campaign" / "map.png")
+    report = engine.sync(root)
+    assert [e.path for e in report.errors] == ["campaign/map.png.md"], report.errors
+    assert "campaign/map.png" not in report.updated
+
+
+def test_correction_race_at_publish_commits_no_source(tmp_path, monkeypatch):
+    from archivist import writers
+
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    companion = root / "campaign" / "map.png.md"
+    replace_in(companion, "blue lantern", "red lantern")
+    note = root / "campaign" / "session1.md"
+    note.write_text(note.read_text(encoding="utf-8") + "\nSmaug watched.\n", encoding="utf-8")
+    real_write = writers.write
+
+    def racing_write(*args, **kwargs):
+        replace_in(companion, "red lantern", "green lantern")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(writers, "write", racing_write)
+    report = engine.sync(root)
+    assert report.updated == (), report
+    assert "Correction changed before publication" in " ".join(e.message for e in report.errors)
+    monkeypatch.setattr(writers, "write", real_write)
+    report = engine.sync(root)
+    assert (report.updated, report.errors) == (("campaign/session1.md",), ())
+
+
 def synced(tmp_path, models):
     root = make_vault(tmp_path / "vault")
     engine, _ = make(tmp_path, models)

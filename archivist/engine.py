@@ -1040,7 +1040,10 @@ class _Sync:
                     existing_parent=self.physical.get(_parent(path), _parent(path)),
                 )
             except EditedFileError:
-                self.issue(path, "convert", f"companion {requested} has your corrections; kept as is")
+                if any(issue.path == requested for issue in self.issues):
+                    self.failed.add(path)  # the correction problem is already reported once
+                else:
+                    self.issue(path, "convert", f"companion {requested} has your corrections; kept as is")
                 continue
             except (ArchivistError, OSError) as exc:
                 self.issue(path, "write", exc)
@@ -1234,6 +1237,8 @@ class _Sync:
 
     def write_problems(self, plan: writers.WriterPlan, report: writers.WriteReport) -> None:
         """A failed folder output affects its descendants, including deleted sources."""
+        if not report.published:
+            self.fail_subtree("")  # nothing was written, so no source reached every store
         by_path = {f.requested_path: f for f in plan.files}
         reported = {issue.path for issue in self.issues if issue.step == "write"}  # D58 read issues
         for problem in report.errors:
