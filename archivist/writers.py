@@ -13,6 +13,7 @@ overwrites or removes a generated file the user edited; it reports it.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
 import posixpath
@@ -21,12 +22,16 @@ import stat
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import cached_property
+from typing import Literal
 from urllib.parse import quote
 
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from archivist.corrections import CorrectionEdit, apply_replacements, classify_edit, exclusions_for
 from archivist.errors import ArchivistError, EditedFileError
+from archivist.extraction import ExcludedAssociation
 from archivist.facts import (
     AliasRow,
     FactStore,
@@ -43,7 +48,14 @@ from archivist.generated import (
     render_generated,
     write_generated,
 )
-from archivist.scan import Manifest, ManifestEntry, ManifestKind, hash_file
+from archivist.scan import (
+    CorrectionRemoval,
+    CorrectionState,
+    Manifest,
+    ManifestEntry,
+    ManifestKind,
+    hash_file,
+)
 from archivist.types import ExtractionResult, Fact, Location
 
 __all__ = [
@@ -51,6 +63,8 @@ __all__ = [
     "AliasRow",
     "AliasesFile",
     "CompanionInfo",
+    "CorrectionObservation",
+    "CorrectionRead",
     "FolderSummary",
     "PendingAlias",
     "RenderedFile",
@@ -60,11 +74,13 @@ __all__ = [
     "SavedFolder",
     "VaultSnapshot",
     "WriteProblem",
+    "WriteRepair",
     "WriteReport",
     "WriterPlan",
     "WriterState",
     "entity_file_name",
     "plan",
+    "read_corrections",
     "resolve_entities",
     "snapshot",
     "write",
@@ -181,6 +197,8 @@ class RenderedFile(BaseModel):
     contributors: tuple[str, ...] = ()  # original sources for entity write errors
     previous_entities: tuple[SavedEntity, ...] = ()  # includes saves absorbed by a merge
     link_section_at: int = 0  # only this suffix contains writer-authored link bullets
+    correction: CorrectionState | None = None
+    correction_paths: tuple[str, ...] = ()
 
 
 class PendingAlias(BaseModel):
@@ -205,6 +223,8 @@ class WriterPlan(BaseModel):
     manifest: tuple[ManifestEntry, ...] = ()  # ownership at plan time
     physical_paths: tuple[tuple[str, str], ...] = ()
     root_binding: tuple[str, int, int] | None = None  # absolute physical root, device, inode
+    correction_read: CorrectionRead | None = None
+    retire: tuple[tuple[str, str, CorrectionState], ...] = ()  # logical ID, old path, tombstone
 
 
 class WriteProblem(BaseModel):
@@ -213,6 +233,117 @@ class WriteProblem(BaseModel):
     path: str
     message: str
     sources: tuple[str, ...] = ()
+
+
+class WriteRepair(BaseModel):
+    model_config = _MODEL_CONFIG
+
+    path: str
+    sections: tuple[str, ...]
+
+
+class CorrectionObservation(BaseModel):
+    """A classified edit, not permission to write without its exact live hash."""
+
+    model_config = _MODEL_CONFIG
+
+    path: str
+    entry: ManifestEntry
+    edit: CorrectionEdit
+    state: CorrectionState
+    companion: CompanionInfo | None = None
+
+
+class CorrectionRead(BaseModel):
+    """Read-only reconciliation inputs; candidates are committed by write only."""
+
+    model_config = _MODEL_CONFIG
+
+    root_binding: tuple[str, int, int]
+    edits: tuple[CorrectionObservation, ...] = ()
+    issues: tuple[WriteProblem, ...] = ()
+    known: tuple[ManifestEntry, ...] = ()
+    retired: tuple[tuple[str, CorrectionState], ...] = ()
+
+    @cached_property
+    def _observations(self) -> dict[str, CorrectionObservation]:
+        return {item.path: item for item in self.edits}
+
+    @cached_property
+    def _known_states(self) -> dict[str, CorrectionState]:
+        states = {entry.path: entry.correction for entry in self.known if entry.correction is not None}
+        states.update({item.path: item.state for item in self.edits})
+        return states
+
+    @cached_property
+    def _rules(self) -> tuple[CorrectionRemoval, ...]:
+        states = (*self._known_states.values(), *(state for _, state in self.retired))
+        return tuple(dict.fromkeys(rule for state in states for rule in state.removals))
+
+    @cached_property
+    def _scoped(self) -> dict[str, tuple[CorrectionRemoval, ...]]:
+        rules: dict[str, list[CorrectionRemoval]] = {}
+        for rule in self._rules:
+            if rule.source is not None:
+                rules.setdefault(rule.source, []).append(rule)
+        return {file: tuple(rows) for file, rows in rules.items()}
+
+    def exclusions(self, file: str) -> tuple[ExcludedAssociation, ...]:
+        return exclusions_for(file, self._scoped.get(_nfc(file), ()))
+
+    def authorization(self, path: str) -> tuple[ManifestEntry, str] | None:
+        edit = self._observations.get(_nfc(path))
+        return (edit.entry, edit.edit.observed_hash) if edit is not None else None
+
+    def replacement(
+        self, path: str, section: Literal["status", "summary", "transcription"], source_fingerprint: str,
+    ) -> str | None:
+        correction = self._known_states.get(_nfc(path))
+        if correction is not None:
+            for item in correction.replacements:
+                if item.section == section and item.source_fingerprint == source_fingerprint:
+                    return item.text
+        return None
+
+    def effective_results(self, results: Sequence[ExtractionResult]) -> tuple[ExtractionResult, ...]:
+        """Apply source-scoped removals without mutating the saved extraction records."""
+        output: list[ExtractionResult] = []
+        for result in results:
+            rows = self._scoped.get(result.file, ())
+            entities = []
+            original: dict[str, list[tuple[str, frozenset[str]]]] = {}
+            for entity in result.entities:
+                key, typ = _key(entity.name), _key(entity.type)
+                keys = frozenset((key, *map(_key, entity.aliases)))
+                original.setdefault(key, []).append((typ, keys))
+                aliases = []
+                for alias in entity.aliases:
+                    if any(
+                        rule.section == "aliases" and rule.entity and rule.alias
+                        and (rule.entity_type is None or _key(rule.entity_type) == typ)
+                        and {key, _key(alias)} == {_key(rule.entity), _key(rule.alias)}
+                        for rule in rows
+                    ):
+                        continue
+                    aliases.append(alias)
+                entities.append(entity.model_copy(update={"aliases": tuple(aliases)}))
+            facts = []
+            for fact in result.facts:
+                name = _key(fact.entity)
+                matches = original.get(name, [("", frozenset((name,)))])
+                if any(
+                    rule.section == "mentions" and rule.entity and rule.quote == fact.quote
+                    and all(
+                        _key(rule.entity) in keys
+                        and (rule.entity_type is None or _key(rule.entity_type) == typ)
+                        for typ, keys in matches
+                    )
+                    for rule in self._scoped.get(fact.source.file, ())
+                ):
+                    continue
+                facts.append(fact)
+            output.append(result.model_copy(update={"entities": tuple(entities), "facts": tuple(facts)}))
+        return tuple(output)
 
 
 class WriteReport(BaseModel):
@@ -224,6 +355,10 @@ class WriteReport(BaseModel):
     pending_aliases: tuple[PendingAlias, ...]
     errors: tuple[WriteProblem, ...]
     state: WriterState
+    repairs: tuple[WriteRepair, ...] = ()
+
+
+WriterPlan.model_rebuild()
 
 
 # ---------------------------------------------------------------- small helpers
@@ -529,9 +664,14 @@ def _companion_info(entry: ManifestEntry, file: pathlib.Path) -> CompanionInfo |
         return None
     if _without_generated(again) != _without_generated(text):
         return None  # cannot reproduce it faithfully: leave the file alone
+    correction = entry.correction
+    if correction is None or (
+        correction.last_accepted_hash == entry.hash and correction.companion_entities
+    ):
+        body = _strip_entities(body)
     return CompanionInfo(
         path=entry.path, source=entry.sources[0], source_hash=source_hash, model=model,
-        title=title, body=_strip_entities(body), extra=tuple(extra),
+        title=title, body=body, extra=tuple(extra),
     )
 
 
@@ -641,6 +781,15 @@ def snapshot(
         if physical is not None and physical != folder:
             physical_paths[folder] = physical
         file = _on_disk(root_path, entry.path, physical, listings)
+        if entry.correction is not None and entry.correction.user_managed_aliases:
+            edited.append(entry.path)  # D101 applies after the user edit is accepted as clean
+            rows = entry.correction.alias_rows or ()
+            user_aliases.append(AliasesFile(
+                path=entry.path, rows=tuple(AliasRow(name=name, aliases=aliases) for name, aliases in rows),
+            ))
+            if file is None or file == "other":
+                missing.append(entry.path)
+            continue
         if file is None or file == "other":
             # A non-file is an occupied name, not a user edit of generated bytes.
             missing.append(entry.path)
@@ -755,6 +904,189 @@ def _on_disk(
     return target if stat.S_ISREG(mode) else "other"
 
 
+# ---------------------------------------------------------------- D58 inspection
+
+
+def _vault_digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _fingerprint_parts(value: object) -> str:
+    return _vault_digest(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _read_owned_bytes(root: pathlib.Path, path: str, parent: str | None) -> bytes | None:
+    file = _on_disk(root, path, parent)
+    if not isinstance(file, pathlib.Path):
+        return None
+    before = file.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(file, flags), "rb") as handle:
+        current = os.fstat(handle.fileno())
+        if current != before or not stat.S_ISREG(current.st_mode):
+            raise ArchivistError("Generated file changed while opening; sync again")
+        data = handle.read()
+        after = os.fstat(handle.fileno())
+    disk = _on_disk(root, path, parent)
+    if (
+        not isinstance(disk, pathlib.Path) or after.st_mtime_ns != before.st_mtime_ns
+        or after.st_ctime_ns != before.st_ctime_ns or disk.lstat() != after
+    ):
+        # st_atime can legitimately change when reading; fstat and lstat above
+        # compare the same post-read state.
+        raise ArchivistError("Generated file changed during read; sync again")
+    return data
+
+
+def _baseline_companion(entry: ManifestEntry, state: CorrectionState) -> CompanionInfo | None:
+    if not entry.sources or _is_text(entry.sources[0]) or state.title is None:
+        return None
+    header = dict(state.header)
+    source_hash, model = header.get("source_hash"), header.get("model")
+    if not isinstance(source_hash, str) or not isinstance(model, str):
+        return None
+    return CompanionInfo(
+        path=entry.path, source=entry.sources[0], source_hash=source_hash,
+        model=model, title=state.title,
+        body=_strip_entities(state.baseline_body) if state.companion_entities else state.baseline_body,
+        extra=tuple((k, v) for k, v in state.header if k not in _HEADER_KEYS),
+    )
+
+
+def read_corrections(
+    root: str | os.PathLike, manifest: Manifest, *,
+    results: Sequence[ExtractionResult] = (), state: WriterState = WriterState(),
+) -> CorrectionRead:
+    """Inspect exact manifest-owned files before model work. Never write or acknowledge edits."""
+    if not isinstance(manifest, Manifest):
+        raise TypeError(f"expected Manifest, got {type(manifest).__name__}")
+    root_path = pathlib.Path(os.fsdecode(os.fspath(root))).resolve(strict=True)
+    if manifest.root.resolve(strict=True) != root_path:
+        raise ArchivistError("manifest belongs to a different vault")
+    st = root_path.stat(follow_symlinks=False)
+    root_identity = (st.st_dev, st.st_ino)
+    _check_bound_root(root_path, root_identity)
+    entries = manifest.entries()
+    parents: dict[str, str | None] = {"": ""}
+    saved_titles = {entity.path: entity.name for entity in state.entities}
+    saved_aliases = {alias.path: alias.rows for alias in state.aliases}
+    media = {entry.path: entry.sources[0] for entry in entries if entry.kind == "companion" and entry.sources}
+    edits: list[CorrectionObservation] = []
+    issues: list[WriteProblem] = []
+    for entry in entries:
+        correction = entry.correction
+        parent = _snapshot_parent(root_path, _parent(entry.path), parents)
+        if entry.kind == "companion":
+            contributors = entry.sources[:1]
+        elif entry.kind == "entity" and correction is not None:
+            contributors = tuple(sorted({
+                media.get(rule.source, rule.source) for _, rule in correction.mention_rules
+                if rule.source is not None
+            }))
+        else:
+            contributors = ()
+        try:
+            data = _read_owned_bytes(root_path, entry.path, parent)
+        except (OSError, ArchivistError) as exc:
+            issues.append(WriteProblem(path=entry.path, message=str(exc), sources=contributors))
+            continue
+        if data is None:
+            if correction is not None and correction.user_managed_aliases:
+                issues.append(WriteProblem(path=entry.path, message="Restore the user-managed aliases file; it is never regenerated"))
+            continue
+        if _vault_digest(data) == entry.hash:
+            continue
+        if correction is None and entry.kind == "aliases" and entry.path in saved_aliases:
+            rows = saved_aliases[entry.path]
+            pairs = {frozenset((_key(row.name), _key(alias))) for row in rows for alias in row.aliases}
+            trusted = []
+            for result in results:
+                for entity in result.entities:
+                    for alias in entity.aliases:
+                        pair = frozenset((_key(entity.name), _key(alias)))
+                        if pair in pairs:
+                            trusted.append(CorrectionRemoval(
+                                section="aliases", key=_fingerprint_parts(sorted(pair)), entity=entity.name,
+                                entity_type=entity.type, source=result.file, alias=alias,
+                            ))
+            correction = CorrectionState(
+                identity=f"aliases:{entry.sources[0] if entry.sources else _parent(entry.path)}",
+                title="Aliases", last_accepted_hash=entry.hash,
+                baseline_body="\n".join(f"- {row.name}: {', '.join(row.aliases)}" for row in rows),
+                alias_rules=tuple(dict.fromkeys(trusted)),
+            )
+        if correction is None or correction.last_accepted_hash != entry.hash:
+            issues.append(WriteProblem(
+                path=entry.path, message="No trusted generated baseline for this edit; original kept",
+                sources=contributors,
+            ))
+            continue
+        if correction.title is not None:
+            title = correction.title
+        elif entry.kind == "entity":
+            title = saved_titles.get(entry.path, "")
+        elif entry.kind == "aliases":
+            title = "Aliases"
+        else:
+            title = _single_line_title(_basename(entry.sources[0]) or root_path.name) if entry.sources else ""
+        if not title:
+            issues.append(WriteProblem(path=entry.path, message="No trusted title for this edit; original kept", sources=contributors))
+            continue
+        metadata = dict(correction.header)
+        aliases = metadata.get("aliases", ())
+        companion = _baseline_companion(entry, correction) if entry.kind == "companion" else None
+        edit = classify_edit(
+            entry.kind, correction, data, title=title,
+            expected_header=metadata or None,
+            trusted_mentions=dict(correction.mention_rules), trusted_aliases=correction.alias_rules,
+            entity_aliases=aliases if isinstance(aliases, tuple) else (),
+            transcription=companion is not None, companion_entities=correction.companion_entities,
+        )
+        if edit.issue is not None or (entry.kind == "aliases" and edit.repairs):
+            message = edit.issue or "Repair the aliases file manually; user-managed aliases are never rewritten"
+            issues.append(WriteProblem(path=entry.path, message=message, sources=contributors))
+            continue
+        replacements = {r.section: r for r in correction.replacements}
+        replacements.update({r.section: r for r in edit.replacements})
+        removals = edit.removals if entry.kind == "aliases" else (*correction.removals, *edit.removals)
+        updated = correction.model_copy(update={
+            "removals": tuple(dict.fromkeys(removals)),
+            "replacements": tuple(replacements.values()),
+            "user_managed_aliases": correction.user_managed_aliases or edit.user_managed_aliases,
+            "alias_rows": tuple((row.name, row.aliases) for row in edit.alias_rows)
+            if edit.alias_rows is not None else correction.alias_rows,
+        })
+        edits.append(CorrectionObservation(path=entry.path, entry=entry, edit=edit, state=updated, companion=companion))
+    _check_bound_root(root_path, root_identity)
+    return CorrectionRead(
+        root_binding=(str(root_path), *root_identity), edits=tuple(edits), issues=tuple(issues),
+        known=tuple(e for e in entries if e.correction is not None), retired=manifest.retired_corrections(),
+    )
+
+
+def _corrected_snapshot(snap: VaultSnapshot, corrections: CorrectionRead) -> VaultSnapshot:
+    if snap.root_binding != corrections.root_binding:
+        raise ArchivistError("correction observations belong to a different vault snapshot")
+    aliases: dict[str, AliasesFile] = {}
+    for path, state in corrections._known_states.items():
+        if state.user_managed_aliases:
+            aliases[path] = AliasesFile(path=path, rows=tuple(
+                AliasRow(name=name, aliases=values) for name, values in state.alias_rows or ()
+            ))
+    companions = {item.path: item for item in snap.companions}
+    current = {item.path: item for item in snap.manifest}
+    for item in corrections.edits:
+        if item.companion is not None and current.get(item.path) == item.entry:
+            companions[item.path] = item.companion
+    return snap.model_copy(update={
+        "user_aliases": tuple(sorted(aliases.values(), key=lambda f: f.path)),
+        "companions": tuple(sorted(companions.values(), key=lambda f: f.path)),
+    })
+
+
 # ---------------------------------------------------------------- entity resolution (pure)
 
 
@@ -795,10 +1127,12 @@ class _Union:
 class _Resolved:
     def __init__(
         self, entity: ResolvedEntity, keys: frozenset[str], previous: tuple[SavedEntity, ...],
+        raw_facts: tuple[Fact, ...],
     ) -> None:
         self.entity = entity
         self.keys = keys
         self.previous = previous
+        self.raw_facts = raw_facts
 
 
 def _live_files(snap: VaultSnapshot) -> set[str]:
@@ -835,7 +1169,8 @@ def _order_facts(facts: list[Fact]) -> list[Fact]:
 
 
 def _resolve(
-    snap: VaultSnapshot, results: Sequence[ExtractionResult], state: WriterState
+    snap: VaultSnapshot, results: Sequence[ExtractionResult], state: WriterState,
+    corrections: CorrectionRead | None = None,
 ) -> list[_Resolved]:
     if not isinstance(snap, VaultSnapshot):
         raise TypeError(f"expected VaultSnapshot, got {type(snap).__name__}")
@@ -850,7 +1185,10 @@ def _resolve(
 
     # Suppressed pairs: in the saved baseline of an edited file but not in the user's rows.
     baselines = {b.path: b for b in state.aliases}
-    forbidden: set[tuple[str, str]] = set()
+    forbidden: set[tuple[str, str]] = {
+        (_key(rule.entity), _key(rule.alias)) for rule in corrections._rules
+        if rule.section == "aliases" and rule.entity and rule.alias
+    } if corrections is not None else set()
     for user_file in snap.user_aliases:
         base = baselines.get(user_file.path)
         if base is None:
@@ -948,7 +1286,7 @@ def _resolve(
             facts=tuple(f.model_copy(update={"entity": display}) for f in ordered),
             folder=_lca(f.source.file for f in ordered),
         )
-        resolved.append(_Resolved(entity, keys, tuple(saved_by_key[k] for k in saved)))
+        resolved.append(_Resolved(entity, keys, tuple(saved_by_key[k] for k in saved), tuple(facts)))
     resolved.sort(key=lambda r: r.entity.identity)
     return resolved
 
@@ -958,9 +1296,13 @@ def resolve_entities(
     results: Sequence[ExtractionResult],
     *,
     state: WriterState = WriterState(),
+    corrections: CorrectionRead | None = None,
 ) -> tuple[ResolvedEntity, ...]:
     """Vault-wide merged entities with their ordered mentions (D91, D95, D96). Pure."""
-    return tuple(r.entity for r in _resolve(snapshot, results, state))
+    if corrections is not None:
+        snapshot = _corrected_snapshot(snapshot, corrections)
+        results = corrections.effective_results(results)
+    return tuple(r.entity for r in _resolve(snapshot, results, state, corrections))
 
 
 # ---------------------------------------------------------------- allocation (pure, D60, P-122)
@@ -1038,6 +1380,56 @@ def _folder_summary_name(folder: str, root_name: str) -> str | None:
     return _generated_name(f"{name}.md") if name else None
 
 
+def _mention_line(fact: Fact, physical: Mapping[str, str], origin: str) -> str:
+    text = _one_line(fact.text) if fact.kind == "fact" else ""
+    source = _physical_file(fact.source.file, physical)
+    return f"- {fact.date} — {text or 'mentioned'} — " + _source_link(source, fact.source.location, origin)
+
+
+def _mention_rules(
+    resolved: _Resolved, physical: Mapping[str, str], origin: str,
+    entity_types: Mapping[tuple[str, str], set[str]],
+) -> tuple[tuple[str, CorrectionRemoval], ...]:
+    by_line: dict[str, set[CorrectionRemoval]] = {}
+    by_quote: dict[tuple[str, str, str], set[tuple[str, str, Location]]] = {}
+    untrusted: set[str] = set()
+    for fact in resolved.raw_facts:
+        rendered = _mention_line(fact, physical, origin)
+        file = fact.source.file
+        types = entity_types.get((file, _key(fact.entity)), set())
+        if not fact.quote.strip() or len(types) > 1:
+            untrusted.add(rendered)
+            continue
+        entity_type = next(iter(types), None)
+        quote_key = (file, _key(fact.entity), fact.quote)
+        by_quote.setdefault(quote_key, set()).add((fact.kind, fact.text, fact.source.location))
+        by_line.setdefault(rendered, set()).add(CorrectionRemoval(
+            section="mentions", key=_fingerprint_parts(quote_key), entity=fact.entity,
+            entity_type=entity_type, source=file, quote=fact.quote,
+        ))
+    trusted = []
+    for line in dict.fromkeys(_mention_line(fact, physical, origin) for fact in resolved.entity.facts):
+        candidates = by_line.get(line, set())
+        if line in untrusted or len(candidates) != 1:
+            continue
+        rule = next(iter(candidates))
+        if len(by_quote[(rule.source or "", _key(rule.entity or ""), rule.quote or "")]) == 1:
+            trusted.append((line, rule))
+    return tuple(trusted)
+
+
+def _input_fingerprint(files: Iterable[str], hashes: Mapping[str, str]) -> str:
+    return _fingerprint_parts([(file, hashes.get(file)) for file in sorted(set(files))])
+
+
+def _trusted_header(file: RenderedFile) -> tuple[tuple[str, str | tuple[str, ...]], ...]:
+    header: list[tuple[str, str | tuple[str, ...]]] = [("archivist", file.kind), ("model", file.model)]
+    if file.kind == "companion" and file.sources and file.source_hash is not None:
+        header += [("source", _basename(file.sources[0])), ("source_hash", file.source_hash)]
+    header.extend(file.extra)
+    return tuple(header)
+
+
 def plan(
     snapshot: VaultSnapshot,
     results: Sequence[ExtractionResult],
@@ -1046,6 +1438,8 @@ def plan(
     state: WriterState = WriterState(),
     statuses: Mapping[str, str] = {},
     summaries: Sequence[FolderSummary] = (),
+    corrections: CorrectionRead | None = None,
+    converted: Sequence[CompanionInfo] = (),
 ) -> WriterPlan:
     """Decide every generated file, its physical name and body. Pure: no I/O."""
     snap = snapshot
@@ -1062,17 +1456,68 @@ def plan(
             raise ArchivistError(f"two summaries for folder {summary.folder!r}")
         given_summaries[summary.folder] = summary
 
-    resolved = _resolve(snap, results, state)
+    raw_results = tuple(results)
+    if corrections is not None:
+        snap = _corrected_snapshot(snap, corrections)
+        results = corrections.effective_results(raw_results)
+    resolved = _resolve(snap, results, state, corrections)
     entities = [r.entity for r in resolved]
     sources = set(snap.sources)
     folders = set(snap.folders)
     edited = set(snap.edited)
+    observations = corrections._observations if corrections is not None else {}
+    edited.difference_update(path for path, item in observations.items() if not item.state.user_managed_aliases)
+    edited.update(path for path, item in observations.items() if item.state.user_managed_aliases)
     manifest = {e.path: e for e in snap.manifest}
     alloc = _Allocator(snap)
     physical = dict(snap.physical_paths)
+    correction_states = corrections._known_states if corrections is not None else {}
+    retired = dict(corrections.retired) if corrections is not None else {}
+    correction_identities: dict[str, list[str]] = {}
+    for path, correction in correction_states.items():
+        if correction.identity is not None:
+            correction_identities.setdefault(correction.identity, []).append(path)
+
+    def prior_corrections(identity: str, paths: Iterable[str]) -> tuple[tuple[str, ...], tuple[CorrectionState, ...]]:
+        prior_paths = tuple(dict.fromkeys((*paths, *correction_identities.get(identity, ()))))
+        states = tuple(correction_states[p] for p in prior_paths if p in correction_states)
+        if identity in retired:
+            states += (retired[identity],)
+        return prior_paths, states
+
+    def corrected(
+        identity: str, paths: Iterable[str], fingerprint: str | None, *,
+        mentions: tuple[tuple[str, CorrectionRemoval], ...] = (),
+        aliases: tuple[CorrectionRemoval, ...] = (), companion_entities: bool = False,
+    ) -> tuple[tuple[str, ...], CorrectionState | None]:
+        if corrections is None:
+            return (), None
+        prior_paths, priors = prior_corrections(identity, paths)
+        replacements = tuple(dict.fromkeys(
+            rep for prior in priors for rep in prior.replacements if rep.source_fingerprint == fingerprint
+        ))
+        if len({rep.section for rep in replacements}) != len(replacements):
+            # Never choose one conflicting user replacement during an entity merge.
+            return prior_paths, None
+        return prior_paths, CorrectionState(
+            identity=identity, baseline_body="", source_fingerprint=fingerprint,
+            removals=tuple(dict.fromkeys(rule for prior in priors for rule in prior.removals)),
+            replacements=replacements, mention_rules=mentions, alias_rules=aliases,
+            companion_entities=companion_entities,
+        )
 
     # Converter companions keep their path (written by converters, not allocated here).
     converter = {c.source: c for c in snap.companions}
+    for companion in converted:
+        if not isinstance(companion, CompanionInfo):
+            raise TypeError("deferred conversions must be CompanionInfo objects")
+        item = observations.get(companion.path)
+        if (
+            item is None or item.companion is None or item.entry != manifest.get(companion.path)
+            or item.companion.source != companion.source or companion.source not in sources
+        ):
+            raise ArchivistError(f"deferred conversion has no exact accepted edit: {companion.path}")
+        converter[companion.source] = companion
     for companion in converter.values():
         alloc.claim(f"companion:{companion.source}", companion.path)
     for entry in snap.manifest:  # also edited/missing/unparsed ones whose source lives
@@ -1109,6 +1554,8 @@ def plan(
     saved_paths = {s.identity: s.path for s in state.entities}
     for entity in entities:
         owned = [saved_paths[entity.identity]] if entity.identity in saved_paths else []
+        if corrections is not None:
+            owned.extend(correction_identities.get(entity.identity, ()))
         logical.append(
             (entity.identity, "entity", _join(entity.folder, entity_file_name(entity.name)), owned)
         )
@@ -1127,7 +1574,9 @@ def plan(
         kept_path = alloc.try_owned(identity, kind, requested, owned)
         if kept_path is not None:
             paths[identity] = kept_path
-    claimed_entities = set(saved_paths.values())
+    claimed_entities = set(saved_paths.values()) | {
+        path for identity, paths_ in correction_identities.items() if identity.startswith("entity:") for path in paths_
+    }
     unclaimed = {
         e.path for e in snap.manifest
         if e.kind == "entity" and e.path not in claimed_entities and e.path not in edited
@@ -1153,12 +1602,50 @@ def plan(
     original_sources = {
         e.path: e.sources[0] for e in snap.manifest if e.kind == "companion" and e.sources
     }
+    raw_hashes = dict(snap.text_hashes)
+    raw_hashes.update({item.source: item.source_hash for item in converter.values()})
+    entity_types: dict[tuple[str, str], set[str]] = {}
+    alias_evidence: dict[frozenset[str], list[CorrectionRemoval]] = {}
+    raw_by_key: dict[str, set[str]] = {}
+    if corrections is not None:
+        live = _live_files(snap)
+        for result in raw_results:
+            if result.file not in live:
+                continue
+            for e in result.entities:
+                entity_types.setdefault((result.file, _key(e.name)), set()).add(e.type)
+                for alias in e.aliases:
+                    pair = frozenset((_key(e.name), _key(alias)))
+                    alias_evidence.setdefault(pair, []).append(CorrectionRemoval(
+                        section="aliases", key=_fingerprint_parts(sorted(pair)), entity=e.name,
+                        entity_type=e.type, source=result.file, alias=alias,
+                    ))
+            for fact in result.facts:
+                if fact.source.file in live:
+                    raw_by_key.setdefault(_key(fact.entity), set()).add(
+                        original_sources.get(fact.source.file, fact.source.file)
+                    )
+
+    def alias_rules(rows: Iterable[AliasRow]) -> tuple[CorrectionRemoval, ...]:
+        return tuple(dict.fromkeys(
+            rule for row in rows for alias in row.aliases
+            for rule in alias_evidence.get(frozenset((_key(row.name), _key(alias))), ())
+        ))
+
     new_entities: list[SavedEntity] = []
     for r in resolved:
         entity = r.entity
         path = paths[entity.identity]
         origin = _physical_generated(path, physical)
-        status = _one_line(statuses.get(entity.identity, saved_status.get(entity.identity, "")))
+        generated_status = _one_line(statuses.get(entity.identity, saved_status.get(entity.identity, "")))
+        prior_paths, correction = corrected(
+            entity.identity, (path, *(p.path for p in r.previous)),
+            _input_fingerprint((source for key in r.keys for source in raw_by_key.get(key, ())), raw_hashes),
+            mentions=_mention_rules(r, physical, origin, entity_types) if corrections is not None else (),
+            aliases=alias_rules((AliasRow(name=entity.name, aliases=entity.aliases),)),
+        )
+        status = apply_replacements(correction, {"status": generated_status},
+                                    source_fingerprint=correction.source_fingerprint if correction else None)["status"]
         names = {_key(entity.name), *(_key(a) for a in entity.aliases)}
         own = sorted({s for n in names for s in by_stem.get(n, [])})  # P-3 plain path order
         blocks = []
@@ -1171,13 +1658,7 @@ def plan(
                     for source in own
                 )
             )
-        mentions = []
-        for fact in entity.facts:
-            text = _one_line(fact.text) if fact.kind == "fact" else ""
-            mentions.append(
-                f"- {fact.date} — {text or 'mentioned'} — "
-                + _source_link(_physical_file(fact.source.file, physical), fact.source.location, origin)
-            )
+        mentions = [_mention_line(fact, physical, origin) for fact in entity.facts]
         blocks.append("## Mentions\n\n" + "\n".join(mentions))
         files[entity.identity] = RenderedFile(
             identity=entity.identity, requested_path=path, kind="entity",
@@ -1186,10 +1667,10 @@ def plan(
             contributors=tuple(sorted({
                 original_sources.get(f.source.file, f.source.file) for f in entity.facts
             })),
-            previous_entities=r.previous,
+            previous_entities=r.previous, correction=correction, correction_paths=prior_paths,
         )
         new_entities.append(
-            SavedEntity(identity=entity.identity, name=entity.name, path=path, status=status)
+            SavedEntity(identity=entity.identity, name=entity.name, path=path, status=generated_status)
         )
 
     # _aliases.md (D100, D101)
@@ -1219,9 +1700,10 @@ def plan(
             for r in members if r.entity.aliases
         )
         body = "\n".join(f"- {row.name}: {', '.join(row.aliases)}" for row in rows)
+        prior_paths, correction = corrected(identity, (path,), None, aliases=alias_rules(rows))
         files[identity] = RenderedFile(
             identity=identity, requested_path=path, kind="aliases", title="Aliases",
-            body=body, model=model, sources=(folder,),
+            body=body, model=model, sources=(folder,), correction=correction, correction_paths=prior_paths,
         )
         new_aliases.append(SavedAliases(path=path, rows=rows))
     for path, base in baselines.items():  # edited files outside entity folders keep their baseline
@@ -1241,6 +1723,14 @@ def plan(
             text, summary_model = saved_folders[folder].summary, saved_folders[folder].model
         else:
             text, summary_model = "", model
+        base_summary = text
+        path = paths[identity]
+        prefix = folder + "/" if folder else ""
+        prior_paths, correction = corrected(
+            identity, (path,), _input_fingerprint((s for s in sources if s.startswith(prefix)), raw_hashes),
+        )
+        text = apply_replacements(correction, {"summary": text},
+                                  source_fingerprint=correction.source_fingerprint if correction else None)["summary"]
         items: list[tuple[str, str, str]] = []  # (display, path, link)
         for source in snap.sources:
             if _parent(source) == folder:
@@ -1263,8 +1753,9 @@ def plan(
             identity=identity, requested_path=paths[identity], kind="folder_summary",
             title=_single_line_title(name), body=body, model=summary_model,
             sources=(folder,), links=tuple(links), link_section_at=len(text) + 2 if text else 0,
+            correction=correction, correction_paths=prior_paths,
         )
-        new_folders.append(SavedFolder(folder=folder, summary=text, model=summary_model))
+        new_folders.append(SavedFolder(folder=folder, summary=base_summary, model=summary_model))
 
     # Companions (D68, S-7) and the Entities section of converter companions.
     linked: dict[str, set[str]] = {}
@@ -1289,15 +1780,21 @@ def plan(
     for note in text_notes:
         identity = f"companion:{note}"
         body, links = entities_section(note, paths[identity])
+        prior_paths, correction = corrected(identity, (paths[identity],), text_hashes[note], companion_entities=bool(links))
         files[identity] = RenderedFile(
             identity=identity, requested_path=paths[identity], kind="companion",
             title=_single_line_title(_basename(note)), body=body, model=model, sources=(note,),
-            source_hash=text_hashes[note], links=links,
+            source_hash=text_hashes[note], links=links, correction=correction, correction_paths=prior_paths,
         )
     for companion in sorted(converter.values(), key=lambda c: c.source):
         identity = f"companion:{companion.source}"
         section, links = entities_section(companion.path, companion.path)
-        body = companion.body
+        prior_paths, correction = corrected(
+            identity, (companion.path,), companion.source_hash, companion_entities=bool(links),
+        )
+        body = apply_replacements(correction, {"transcription": companion.body},
+                                  source_fingerprint=companion.source_hash)["transcription"]
+        prefix_length = len(body) + 2 if body and section else 0
         if section:
             body = f"{body}\n\n{section}" if body else section
         files[identity] = RenderedFile(
@@ -1305,7 +1802,7 @@ def plan(
             title=companion.title, body=body, model=companion.model,
             sources=(companion.source,), source_hash=companion.source_hash,
             extra=companion.extra, links=links,
-            link_section_at=len(companion.body) + 2 if companion.body and section else 0,
+            link_section_at=prefix_length, correction=correction, correction_paths=prior_paths,
         )
 
     # Order: aliases, entity, folder summaries deepest first, companions (links resolved last).
@@ -1328,6 +1825,13 @@ def plan(
         p for p in manifest
         if p not in planned_paths and p not in edited and p not in keep_converter
     )
+    planned_identities = {f.identity for f in planned}
+    transfer_paths = {p for f in planned if f.correction is not None for p in f.correction_paths}
+    tombstones = tuple(
+        (item.identity, path, item) for path in stale if path not in transfer_paths
+        and (item := correction_states.get(path)) is not None and item.identity is not None
+        and item.identity not in planned_identities and (item.removals or item.replacements)
+    )
     new_state = WriterState(
         entities=tuple(sorted(new_entities, key=lambda s: s.identity)),
         folders=tuple(sorted(new_folders, key=lambda s: s.folder)),
@@ -1345,6 +1849,8 @@ def plan(
         manifest=snap.manifest,
         physical_paths=snap.physical_paths,
         root_binding=snap.root_binding,
+        correction_read=corrections,
+        retire=tombstones,
     )
 
 
@@ -1382,6 +1888,7 @@ def write(
     *,
     store: FactStore | None = None,
     now: datetime | None = None,
+    corrections: CorrectionRead | None = None,
 ) -> WriteReport:
     """Publish a plan through `archivist.generated`, then remove stale owned files.
 
@@ -1406,6 +1913,8 @@ def write(
         raise ArchivistError(f"notes root changed since Writers snapshot: {root_path}")
     _check_bound_root(root_path, root_identity)
     generated = now if now is not None else datetime.now(UTC)
+    if corrections != plan.correction_read:
+        raise ArchivistError("publish with the same correction observations used to plan")
 
     written: list[str] = []
     removed: list[str] = []
@@ -1417,6 +1926,44 @@ def write(
 
     physical = dict(plan.physical_paths)
     expected = {entry.path: entry for entry in plan.manifest}
+    verified: dict[str, tuple[ManifestEntry, str]] = {}
+    advanced: set[str] = set()
+    blocked = {item.path for item in corrections.issues} if corrections is not None else set()
+    repairs: dict[str, tuple[str, ...]] = {}
+    carried: dict[str, str] = {}
+    if corrections is not None:
+        for observation in corrections.edits:
+            path, observed = observation.path, observation.edit.observed_hash
+            folder = _parent(path)
+            parent = physical.get(folder, folder)
+            current = manifest.get(path)
+            try:
+                raw = _read_owned_bytes(root_path, path, parent)
+                digest = _vault_digest(raw) if raw is not None else None
+            except (OSError, ArchivistError):
+                digest = None
+            if current == observation.entry and digest == observed:
+                verified[path] = (observation.entry, observed)
+            elif (
+                current is not None and current == expected.get(path) and digest == current.hash
+                and current.kind == observation.entry.kind == "companion"
+                and current.sources == observation.entry.sources and current.correction is not None
+                and current.correction.last_accepted_hash == observed
+            ):
+                # Converter used the exact authorization while replacing a changed source.
+                advanced.add(path)
+            else:
+                original_sources = observation.entry.sources[:1] if observation.entry.kind == "companion" else ()
+                errors.append(WriteProblem(
+                    path=path, message="Correction changed before publication; sync again", sources=original_sources,
+                ))
+        _check_bound_root(root_path, root_identity)
+        if errors:
+            return WriteReport(
+                written=(), removed=(), kept_edited=tuple(sorted(kept | {error.path for error in errors})),
+                pending_aliases=(), errors=tuple(errors), state=plan.previous,
+            )
+    tombstones = {path: (identity, state) for identity, path, state in plan.retire}
     restored: dict[str, SavedEntity] = {}
     protected_paths: set[str] = set()
     planned = {file.identity: file for file in plan.files}
@@ -1432,6 +1979,17 @@ def write(
         folder = _parent(requested)
         path: str | None = None
         try:
+            if corrections is not None and (file.correction is None or blocked.intersection(file.correction_paths)):
+                raise ArchivistError("Unresolved or conflicting corrections; original output kept")
+            baseline = file.correction
+            if baseline is not None:
+                has_entities = baseline.companion_entities and any(
+                    identity not in retarget or retarget[identity] is not None for identity in file.links
+                )
+                baseline = baseline.model_copy(update={
+                    "baseline_body": body.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n"),
+                    "title": file.title, "header": _trusted_header(file), "companion_entities": has_entities,
+                })
             path = write_generated(
                 root_path, manifest, path=requested, kind=file.kind, title=file.title,
                 body=body, model=file.model, sources=file.sources,
@@ -1439,16 +1997,18 @@ def write(
                 comment=ALIASES_COMMENT if file.kind == "aliases" else WARNING,
                 existing_parent=_parent(origin), root_identity=root_identity,
                 owned_entries=owned, reserved_names=reserved[folder],
+                correction=baseline, accepted_edit=verified.get(requested),
             )
         except EditedFileError as exc:
             kept.add(requested)
-            if any(previous.path != requested for previous in file.previous_entities):
+            if corrections is not None or any(previous.path != requested for previous in file.previous_entities):
                 errors.append(WriteProblem(path=requested, message=str(exc)[:500], sources=file.contributors))
         except (ArchivistError, OSError) as exc:
             errors.append(WriteProblem(path=requested, message=str(exc)[:500], sources=file.contributors))
         if path is None:
             failed.add(file.identity)
             retarget[file.identity] = None
+            protected_paths.update(file.correction_paths)
             for previous in file.previous_entities:
                 protected_paths.add(previous.path)
                 restored[previous.identity] = previous
@@ -1472,6 +2032,14 @@ def write(
             continue
         written.append(path)
         actual[file.identity] = path
+        if corrections is not None and baseline is not None:
+            for prior in file.correction_paths:
+                carried[prior] = path
+                observation = corrections._observations.get(prior)
+                if observation is not None and observation.edit.repairs and (prior == path or prior in advanced):
+                    repairs[path] = observation.edit.repairs
+            if file.identity in dict(corrections.retired):
+                manifest.forget_retired_correction(file.identity)
         if path != file.requested_path:
             retarget[file.identity] = _physical_generated(path, physical)
 
@@ -1481,18 +2049,54 @@ def write(
             continue
         if stale_path in protected_paths or stale_path in actual.values():
             continue  # a failed move keeps its prior page; never delete a reused path
+        if stale_path in verified and stale_path not in carried and stale_path not in tombstones:
+            kept.add(stale_path)
+            errors.append(WriteProblem(path=stale_path, message="No safe destination for accepted correction; original kept"))
+            continue
         try:
             folder = _parent(stale_path)
             parent = physical.get(folder, folder)
             remove_generated(
                 root_path, manifest, stale_path, existing_parent=parent,
-                expected_entry=entry, root_identity=root_identity,
+                expected_entry=entry, root_identity=root_identity, accepted_edit=verified.get(stale_path),
             )
             removed.append(stale_path)
-        except EditedFileError:
+            if stale_path in tombstones:
+                identity, tombstone = tombstones[stale_path]
+                manifest.retire_correction(identity, tombstone)
+            if corrections is not None and stale_path in carried:
+                observation = corrections._observations.get(stale_path)
+                if observation is not None and observation.edit.repairs:
+                    repairs[carried[stale_path]] = observation.edit.repairs
+        except EditedFileError as exc:
             kept.add(stale_path)
+            if stale_path in verified:
+                errors.append(WriteProblem(path=stale_path, message=str(exc)[:500]))
         except (ArchivistError, OSError) as exc:
             errors.append(WriteProblem(path=stale_path, message=str(exc)[:500]))
+
+    if corrections is not None:
+        for observation in corrections.edits:
+            path = observation.path
+            if not observation.state.user_managed_aliases:
+                continue
+            if errors:
+                continue  # a dependent publish failed; leave the alias edit dirty for retry
+            try:
+                folder = _parent(path)
+                _check_bound_root(root_path, root_identity)
+                raw = _read_owned_bytes(root_path, path, physical.get(folder, folder))
+                if (
+                    manifest.get(path) != observation.entry or raw is None
+                    or _vault_digest(raw) != observation.edit.observed_hash
+                ):
+                    raise EditedFileError("Aliases changed before acknowledgement; sync again")
+                digest = observation.edit.observed_hash
+                metadata = observation.state.model_copy(update={"last_accepted_hash": digest})
+                manifest.record(observation.entry.model_copy(update={"hash": digest, "correction": metadata}))
+            except (ArchivistError, OSError) as exc:
+                errors.append(WriteProblem(path=path, message=str(exc)[:500]))
+                kept.add(path)
 
     # State with actual paths; aliases baselines only for files actually written.
     entities = {
@@ -1524,6 +2128,7 @@ def write(
         pending_aliases=plan.pending_aliases,
         errors=tuple(errors),
         state=state,
+        repairs=tuple(WriteRepair(path=path, sections=sections) for path, sections in sorted(repairs.items())),
     )
     if store is not None:
         store.writer_state = state

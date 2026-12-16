@@ -1,4 +1,4 @@
-"""Tests for archivist.writers phase 1 and archivist.facts (docs/contracts/writers.md).
+"""Tests for archivist.writers (phases 1 and 2) and archivist.facts (docs/contracts/writers.md).
 
 Fixtures live under tmp_path only; the fact store path is always under tmp_path.
 """
@@ -912,3 +912,111 @@ def test_stale_cleanup_does_not_follow_parent_rebound_during_hash(tmp_path, monk
     check("fixture behind replacement untouched", {"n.md.md": b"untouched"}, snapshot_files(outside))
     assert (parked / "n.md.md").is_file()
     check("owned stale path not removed", ((), ("A/n.md.md",)), (report.removed, report.kept_edited))
+
+
+# ---------------------------------------------------------------- D58 corrections (phase 2)
+
+
+class CorrectingVault(Vault):
+    """Syncs the way the engine will: read corrections once, then plan and publish with them."""
+
+    def sync(self, results=(), *, statuses=None, summaries=(), model="m", drop=()):
+        manifest = Manifest.load(self.root)
+        store = FactStore.load(self.store_path)
+        for r in results:
+            store.put(r)
+        self.corrections = writers.read_corrections(
+            self.root, manifest, results=store.results(), state=store.writer_state,
+        )
+        snap = writers.snapshot(self.root, manifest)
+        plan = writers.plan(snap, store.results(), model=model, state=store.writer_state,
+                            statuses=statuses or {}, summaries=summaries, corrections=self.corrections)
+        report = writers.write(self.root, manifest, plan, store=store, now=NOW,
+                               corrections=self.corrections)
+        manifest.save()
+        store.save()
+        self.plan = plan
+        return report
+
+
+def ann_and_bob(bob_text="Bob was met."):
+    return [result("n.md", [ent("Ann"), ent("Bob")],
+                   [fact("Ann", "n.md", "Ann met Bob."), fact("Bob", "n.md", bob_text)])]
+
+
+def edit(v, rel, old, new):
+    text = v.read(rel)
+    assert old in text, text
+    (v.root / rel).write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_status_replacement_kept_until_source_changes(tmp_path):
+    v = CorrectingVault(tmp_path, {"n.md": "Ann met Bob.\n"})
+    status = {"entity:ann": "Alive."}
+    check("first sync", (), v.sync(ann_and_bob(), statuses=status).errors)
+    edit(v, "_Ann.md", "**Status:** Alive.", "**Status:** Alive and well.")
+    report = v.sync(ann_and_bob(), statuses=status)
+    check("accepted edit", (("_Ann.md",), (), ()),
+          (tuple(e.path for e in v.corrections.edits), report.errors, report.kept_edited))
+    assert "**Status:** Alive and well." in v.read("_Ann.md")
+    v.sync(ann_and_bob(), statuses=status)
+    assert "**Status:** Alive and well." in v.read("_Ann.md"), "replacement survives regeneration"
+    (v.root / "n.md").write_text("Ann met Bob twice.\n", encoding="utf-8")
+    v.sync(ann_and_bob(), statuses=status)
+    assert "**Status:** Alive.\n" in v.read("_Ann.md"), "S-8: a changed source regenerates the status"
+
+
+def test_deleted_mention_stays_suppressed_after_page_retires(tmp_path):
+    v = CorrectingVault(tmp_path, {"n.md": "Ann met Bob.\n"})
+    v.sync(ann_and_bob())
+    text = v.read("_Bob.md")
+    (v.root / "_Bob.md").write_text(
+        "\n".join(line for line in text.split("\n") if "Bob was met." not in line), encoding="utf-8",
+    )
+    report = v.sync(ann_and_bob())
+    check("errors", (), report.errors)
+    assert not (v.root / "_Bob.md").exists(), "page with no remaining mentions is retired"
+    (v.root / "n.md").write_text("Ann met Bob again.\n", encoding="utf-8")
+    check("errors after source change", (), v.sync(ann_and_bob("Bob was met.")).errors)
+    assert not (v.root / "_Bob.md").exists(), "S-3: a removed mention never comes back"
+    assert "Ann met Bob." in v.read("_Ann.md"), "unrelated facts are not suppressed"
+
+
+def test_edit_without_trusted_baseline_is_kept_and_reported(tmp_path):
+    v = Vault(tmp_path, {"n.md": "x"})
+    v.sync([result("n.md", [ent("Ann")], [fact("Ann", "n.md", "One.")])])  # phase-1 sync: no baseline
+    edit(v, "_Ann.md", "One.", "One (fixed).")
+    edited = v.read("_Ann.md")
+    c = CorrectingVault.__new__(CorrectingVault)
+    c.__dict__.update(v.__dict__)
+    report = c.sync([result("n.md", [ent("Ann")], [fact("Ann", "n.md", "Two.")])])
+    check("original kept", edited, v.read("_Ann.md"))
+    check("issue", ("_Ann.md",), tuple(p.path for p in c.corrections.issues))
+    assert "_Ann.md" in report.kept_edited, report
+
+
+def test_write_rejects_other_correction_observations(tmp_path):
+    v = CorrectingVault(tmp_path, {"n.md": "Ann met Bob.\n"})
+    v.sync(ann_and_bob())
+    manifest = Manifest.load(v.root)
+    plan = writers.plan(writers.snapshot(v.root, manifest), (), model="m",
+                        corrections=writers.read_corrections(v.root, manifest))
+    with pytest.raises(ArchivistError, match="same correction observations"):
+        writers.write(v.root, manifest, plan, now=NOW)
+
+
+def test_correction_changed_after_reading_is_not_published(tmp_path):
+    v = CorrectingVault(tmp_path, {"n.md": "Ann met Bob.\n"})
+    status = {"entity:ann": "Alive."}
+    v.sync(ann_and_bob(), statuses=status)
+    edit(v, "_Ann.md", "Alive.", "Alive and well.")
+    manifest = Manifest.load(v.root)
+    store = FactStore.load(v.store_path)
+    corrections = writers.read_corrections(v.root, manifest, results=store.results(), state=store.writer_state)
+    plan = writers.plan(writers.snapshot(v.root, manifest), store.results(), model="m",
+                        state=store.writer_state, statuses=status, corrections=corrections)
+    edit(v, "_Ann.md", "Alive and well.", "Missing.")
+    raced = v.read("_Ann.md")
+    report = writers.write(v.root, manifest, plan, now=NOW, corrections=corrections)
+    check("racing edit untouched", raced, v.read("_Ann.md"))
+    check("reported", ("_Ann.md",), tuple(p.path for p in report.errors))
