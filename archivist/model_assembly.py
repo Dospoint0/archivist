@@ -467,4 +467,6 @@ def default_components(data_dir: Path | None = None) -> Components:
     }
     manager = _ReleaseRuntimeManager(resolved, files)
     models = RuntimeModelSet(resolved.catalog, resolved.selection, manager, embedding_prefixes=prefixes)
-    return Components(models=models, scan_dpi=image.scan_dpi)
+    return Components(
+        models=models, scan_dpi=image.scan_dpi, index_cache_dir=root.resolve() / "cache" / "torch",
+    )

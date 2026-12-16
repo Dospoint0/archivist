@@ -213,6 +213,7 @@ def test_override_is_read_only_and_approval_free_when_verified(tmp_path, monkeyp
     monkeypatch.setattr(assembly, "plan_downloads", _never)
     components = assembly.default_components(tmp_path)
     assert components.scan_dpi == 173
+    assert components.index_cache_dir == tmp_path.resolve() / "cache" / "torch"
     assert components.models.model_id("speech") == "aud"
     assert components.models.model_id("vision") == "img"
     components.models.close()

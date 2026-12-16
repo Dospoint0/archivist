@@ -822,3 +822,47 @@ def test_follow_up_asks_reuse_index_and_close_releases(tmp_path):
 def test_components_validation():
     with pytest.raises(ValueError):
         Components(models=FakeModels(), scan_dpi=0)
+
+
+def test_index_runtime_starts_with_app_cache_before_first_index_use(tmp_path, monkeypatch):
+    import archivist.engine as engine_module
+    import archivist.index as index_module
+
+    calls = []
+    monkeypatch.setattr(index_module, "initialize_index_runtime", lambda cache: calls.append(("init", cache)))
+    monkeypatch.setattr(index_module, "open_index", lambda d, p: calls.append(("open", d)) or "index")
+    monkeypatch.setattr(index_module, "rebuild_index", lambda d, p, docs, *, expected_marker: calls.append(("rebuild", d)))
+    cache = tmp_path / "cache"
+    components = Components(models=FakeModels(), scan_dpi=72, index_cache_dir=cache)
+    assert calls == [], "constructing components loads nothing"
+    assert components.index_marker is engine_module._txtai_marker
+    assert components.open_index(tmp_path / "i", None) == "index"
+    components.rebuild_index(tmp_path / "i", None, (), expected_marker=None)
+    assert calls == [("init", cache), ("open", tmp_path / "i"), ("init", cache), ("rebuild", tmp_path / "i")]
+    plain = Components(models=FakeModels(), scan_dpi=72)
+    assert plain.open_index is engine_module._open_txtai_index
+
+
+@pytest.mark.skipif(os.name != "posix", reason="literal backslash and drive-like names are POSIX-only")
+def test_literal_windows_looking_names_commit_end_to_end(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    for name in ("a\\b.md", "C:notes.md", "ok.md"):
+        (root / name).write_text("Grimble met Smaug.\n", encoding="utf-8")
+    (root / "D:").mkdir()
+    (root / "D:" / "n.md").write_text("Grimble.\n", encoding="utf-8")
+    engine, _ = make(tmp_path)
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.created == ("C:notes.md", "D:/n.md", "a\\b.md", "ok.md")
+    assert engine.status(root).scan.stale is False
+    page = root / "_Grimble.md"
+    page.write_text(
+        "\n".join(line for line in page.read_text(encoding="utf-8").split("\n") if "C%3Anotes" not in line),
+        encoding="utf-8",
+    )
+    assert engine.sync(root).errors == (), "a correction scoped to a drive-like source is stored"
+    (root / "a\\b.md").unlink()
+    report = engine.sync(root)
+    assert (report.deleted, report.errors) == (("a\\b.md",), ())
+    assert engine.status(root).scan.stale is False

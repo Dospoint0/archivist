@@ -4,7 +4,7 @@ Updated by the lead agent after each module passes.
 
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |
-| Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
+| Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. A 2026-12-16 maturin build contained no `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
 | Model catalog and probe | CAT-1–3 hidden 113/113, CAT-4/5 hidden 64/64; reviewed and hardened | Codex, Claude, subagents | 4 | Real CUDA JSON generation confirmed on Qwen3.5-0.8B; release proof incomplete, transient transfer resumability pending |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
@@ -35,9 +35,9 @@ Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Queued fixes
 
-- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, pending review). Remaining: safe end-to-end commit of existing POSIX source names containing literal backslash or a Windows-drive-like prefix.
+- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, pending review). POSIX source names containing a literal backslash or a Windows-drive-like prefix now sync, correct and delete end to end.
 
-- **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly still needs to call the one-time bootstrap with its app-data cache directory.
+- **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly initializes the index runtime with `<app-data>/cache/torch` before first index use.
 
 ## Provisional decisions (lead; owner reviews in batches)
 
