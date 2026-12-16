@@ -303,6 +303,21 @@ def test_commit_rejects_malformed_paths(vault: Path, state: Path, bad: str) -> N
     assert not state.exists(), f"state written despite malformed path {bad!r}"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="literal backslash and drive-like names are POSIX-only")
+def test_commit_accepts_literal_posix_names_that_look_like_windows_paths(vault: Path, state: Path) -> None:
+    names = ["a\\b.md", "C:notes.md", "D:/n.md"]
+    for name in names:
+        write(vault, name)
+    for bad in ("x\\y.md", "E:missing.md"):
+        with pytest.raises(ArchivistError):
+            commit_state(vault, [bad], state_path=state)
+    commit_state(vault, names, state_path=state)
+    check(sorted(json.loads(state.read_text())["files"]), sorted(names), "literal names recorded")
+    (vault / "a\\b.md").unlink()
+    commit_state(vault, ["a\\b.md"], state_path=state)  # a recorded name can be dropped
+    check(sorted(json.loads(state.read_text())["files"]), ["C:notes.md", "D:/n.md"], "deleted name dropped")
+
+
 def test_commit_hidden_follows_include_hidden(vault: Path, state: Path) -> None:
     write(vault, ".h.md")
     write(vault, ".obsidian/n.md")
