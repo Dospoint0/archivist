@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from typing import get_args
 
 from archivist.errors import ArchivistError, EditedFileError
-from archivist.scan import Manifest, ManifestEntry, ManifestKind, hash_file
+from archivist.scan import CorrectionState, Manifest, ManifestEntry, ManifestKind, hash_file
 
 __all__ = ["WARNING", "remove_generated", "render_generated", "write_generated"]
 
@@ -455,6 +455,8 @@ def write_generated(
     root_identity: tuple[int, int] | None = None,
     owned_entries: tuple[ManifestEntry, ...] | None = None,
     reserved_names: Collection[str] = (),
+    correction: CorrectionState | None = None,
+    accepted_edit: tuple[ManifestEntry, str] | None = None,
 ) -> str:
     """Write a generated file and record it; returns the actual vault-relative path.
 
@@ -470,6 +472,10 @@ def write_generated(
     check_root_binding()
     path = _check_path(path, existing_parent=existing_parent is not None)
     _check_kind(kind)
+    if accepted_edit is not None:
+        owner, _ = accepted_edit
+        if owner.path != path or manifest.get(path) != owner or owner.kind != kind:
+            raise EditedFileError(f"correction ownership changed before publication: {path}")
     if not isinstance(sources, tuple):
         raise TypeError(f"sources must be a tuple, got {type(sources).__name__}")
 
@@ -558,16 +564,34 @@ def write_generated(
                     underscores += 1
             actual = prefix + candidate
             target = folder / candidate
-            new_entry = ManifestEntry(path=actual, kind=kind, hash=data_hash, sources=sources)
+            prior = entry.correction if entry is not None else None
+            metadata = correction
+            if metadata is not None:
+                metadata = metadata.model_copy(update={"last_accepted_hash": data_hash})
+            elif accepted_edit is not None and prior is not None:
+                # A converter may publish newer media before Writers runs; retain
+                # existing rules and the exact edit observation it advanced from.
+                metadata = prior.model_copy(update={"last_accepted_hash": accepted_edit[1]})
+            elif prior is not None:
+                metadata = prior
+            new_entry = ManifestEntry(
+                path=actual, kind=kind, hash=data_hash, sources=sources, correction=metadata,
+            )
 
             def held_by_user() -> None:
                 # P-55 / P-59: the name now holds someone else's file; it is taken, and
                 # an old entry for it is dropped so the user's file is no longer "generated".
+                if accepted_edit is not None:
+                    raise EditedFileError(f"accepted correction changed before publication: {path}")
                 taken.add(candidate)
                 if entry is not None and manifest.get(actual) == entry:
                     manifest.remove(actual)
 
             state = _state(folder, candidate) if entry is not None else None
+            if entry is not None and prior is not None and prior.user_managed_aliases:
+                raise EditedFileError(f"user-managed aliases are never rewritten: {actual}")
+            if accepted_edit is not None and (entry != accepted_edit[0] or state != "exact"):
+                raise EditedFileError(f"accepted correction changed before publication: {path}")
             if state == "lookalike":
                 held_by_user()
                 continue
@@ -578,21 +602,24 @@ def write_generated(
                 if before[0] != stat.S_IFREG or target.is_junction():
                     held_by_user()  # an occupied name, not an edited regular generated file
                     continue
-                if before[3] != entry.hash:
-                    if not overwrite_edited:
-                        raise EditedFileError(f"generated file was corrected by the user: {actual}")
-                elif _same_apart_from_generated(target, text):
+                if accepted_edit is not None and before[3] != accepted_edit[1]:
+                    raise EditedFileError(f"accepted correction changed before publication: {path}")
+                if before[3] != entry.hash and accepted_edit is None and not overwrite_edited:
+                    raise EditedFileError(f"generated file was corrected by the user: {actual}")
+                if (before[3] == entry.hash or accepted_edit is not None) and _same_apart_from_generated(target, text):
                     check_root_binding()
                     if manifest.get(actual) != entry:
                         continue
-                    # P-40r: unchanged file; only the entry's sources follow the caller.
-                    if entry.sources != new_entry.sources:
-                        manifest.record(
-                            ManifestEntry(
-                                path=entry.path, kind=entry.kind, hash=entry.hash,
-                                sources=new_entry.sources,
-                            )
-                        )
+                    if accepted_edit is not None:
+                        check_root_binding()
+                        if _fingerprint(target) != before:
+                            raise EditedFileError(f"accepted correction changed before publication: {path}")
+                    unchanged_metadata = metadata
+                    if correction is not None:
+                        unchanged_metadata = correction.model_copy(update={"last_accepted_hash": before[3]})
+                    unchanged = new_entry.model_copy(update={"hash": before[3], "correction": unchanged_metadata})
+                    if unchanged != entry:
+                        manifest.record(unchanged)
                     return actual
                 tmp = temp_file()
                 check_root_binding()
@@ -601,6 +628,8 @@ def write_generated(
                 # P-54: re-check right before replacing; a change means someone else's file.
                 now = _fingerprint(target) if _state(folder, candidate) == "exact" else None
                 if now != before:
+                    if accepted_edit is not None:
+                        raise EditedFileError(f"accepted correction changed before publication: {path}")
                     if now is not None or _state(folder, candidate) is not None:
                         held_by_user()
                     continue  # vanished files are simply written again
@@ -742,6 +771,7 @@ def remove_generated(
     existing_parent: str | None = None,
     expected_entry: ManifestEntry | None = None,
     root_identity: tuple[int, int] | None = None,
+    accepted_edit: tuple[ManifestEntry, str] | None = None,
 ) -> None:
     """Drop an owned entry; Writers can require exact identity and hash before unlinking."""
     root_path = _check_root(root, manifest)
@@ -750,13 +780,20 @@ def remove_generated(
     if current is None:
         _check_path(path)  # P-60: the full rules apply only to paths not yet recorded
         raise ArchivistError(f"not a generated file in the manifest: {path!r}")
+    if current.correction is not None and current.correction.user_managed_aliases:
+        raise EditedFileError(f"user-managed aliases are never removed: {path}")
     parts = path.split("/")
     if expected_entry is not None:
         if current != expected_entry or existing_parent is None or root_identity is None:
             raise ArchivistError(f"stale ownership changed or was not verified: {path!r}")
         folders = _existing_parent_parts(path, existing_parent)
+        verified = current
+        if accepted_edit is not None:
+            if accepted_edit[0] != current:
+                raise EditedFileError(f"correction ownership changed before cleanup: {path}")
+            verified = current.model_copy(update={"hash": accepted_edit[1]})
         _remove_owned(
-            root_path, [*folders, parts[-1]], current, root_identity,
+            root_path, [*folders, parts[-1]], verified, root_identity,
             still_owned=lambda: manifest.get(path) == current,
         )
         if manifest.get(path) == current:

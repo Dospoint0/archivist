@@ -19,11 +19,14 @@ def write_generated(root, manifest: Manifest, *, path: str, kind: ManifestKind, 
                     overwrite_edited: bool = False, comment: str = WARNING,
                     existing_parent: str | None = None,
                     owned_entries: tuple[ManifestEntry, ...] | None = None,
-                    reserved_names: Collection[str] = (), root_identity: tuple[int, int] | None = None) -> str
+                    reserved_names: Collection[str] = (), root_identity: tuple[int, int] | None = None,
+                    correction: CorrectionState | None = None,
+                    accepted_edit: tuple[ManifestEntry, str] | None = None) -> str
 
 def remove_generated(root, manifest: Manifest, path: str, *, existing_parent: str | None = None,
                      expected_entry: ManifestEntry | None = None,
-                     root_identity: tuple[int, int] | None = None) -> None
+                     root_identity: tuple[int, int] | None = None,
+                     accepted_edit: tuple[ManifestEntry, str] | None = None) -> None
 ```
 
 ## render_generated (P-34)
@@ -71,6 +74,10 @@ Deletes the file at `path` if it exists and removes the manifest entry. If `path
 ## Writer-owned publication
 
 Writers can supply a verified lexical `existing_parent` spelling for a real on-disk parent, even when the parent name itself is not portable. Only the generated basename must be portable in this mode. `owned_entries` limits reuse to planned ownership; `reserved_names` prevents another planned identity's basename from being taken in a fallback. With `root_identity`, reject a rebound root and use descriptor-anchored publication. Stale cleanup with `expected_entry` verifies matching manifest ownership and exact on-disk bytes before removing the file. Ordinary callers retain round-3 behavior if the optional guards are absent.
+
+## Correction-aware publication (D58 phase 2)
+
+Writers passes `correction` (the trusted baseline to store on the entry; its `last_accepted_hash` is set to the written hash) and, for a user-edited file it has classified, `accepted_edit = (entry, observed_hash)`. With `accepted_edit`, the edited file may be replaced only while the manifest entry still equals `entry` and the exact on-disk bytes still hash to `observed_hash`; any other state (changed entry, re-edited, replaced by a user file, renamed) raises `EditedFileError` and writes nothing. Without `correction`, an existing entry keeps its prior correction metadata. Entries flagged `user_managed_aliases` (D101) are never rewritten or removed (`EditedFileError`). `remove_generated(..., expected_entry=..., accepted_edit=...)` likewise unlinks an accepted edited file only at its exact observed hash.
 
 ## Libraries
 Python stdlib, pydantic and the existing `archivist.scan`. No YAML library (a YAML parser may be used in tests only if one is already installed; otherwise test the quoting rules by string comparison).
