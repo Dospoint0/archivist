@@ -1,13 +1,13 @@
 """Offline checks for the parallel retrieval comparison.
 
-Index: test_bridges, test_text_credit, test_table, test_reservations, test_parallel.
+Index: test_bridges, test_text_credit, test_table, test_reservations, test_supplements, test_parallel.
 """
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from types import SimpleNamespace
 
 from scripts import benchmark_pools, retrieval_jina
-from scripts.retrieval_pools import balanced, finish_pool, paragraph_order, table_priority
+from scripts.retrieval_pools import balanced, finish_pool, paragraph_order, supplements, table_priority
 from scripts.retrieval_scores import measure, summarize
 from scripts.retrieval_variants import Span, pack
 
@@ -56,6 +56,20 @@ def test_reservations():
     assert selected == [passages[0], passages[-1]]
 
 
+def test_supplements():
+    """In a nearly full baseline. Keep all prior bytes and fit a second clause across files."""
+    sources = {"a": "alpha " + "é" * 1297, "b": "x" * 1200, "c": "find omega " + "y" * 1200}
+    passages = [Span(k, 0, len(v)) for k, v in sources.items()]
+    trials = supplements("find alpha and find omega", passages, sources, passages, passages[:1], [])
+    pools = {name: rows for _, name, rows in trials}
+    assert pools["table-3900"] == passages[:2]
+    assert pools["clauses-3900"] == passages[::2]
+    for rows in pools.values():
+        assert passages[0] in rows
+        assert set(rows) <= set(passages)
+        assert measure(rows, [], sources)["bytes"] <= 3900
+
+
 def test_parallel(monkeypatch):
     """In mocked GPU and real spawned CPU workers. Verify control parity, limits and paired methods."""
     text = "\n\n".join(f"Sentence {i}. " + "é" * 150 for i in range(20))
@@ -69,7 +83,7 @@ def test_parallel(monkeypatch):
     with ProcessPoolExecutor(3, mp_context=multiprocessing.get_context("spawn")) as workers:
         trace = benchmark_pools.evaluate(snapshot, sources, [], "x", (ranker, sampler), workers=workers)
     by_name = {t["method"]: t for t in trace["trials"]}
-    assert len(by_name) == len(trace["trials"]) == 14
+    assert len(by_name) == len(trace["trials"]) == 18
     assert trace["new_pairs"] == 20
     passage = Span("a", 0, len(text))
     order = paragraph_order(snapshot["question"], [passage], sources)
@@ -79,7 +93,7 @@ def test_parallel(monkeypatch):
             continue
         metrics = trial["metrics"]
         assert metrics["items"] <= (8 if name == "eight" else 16)
-        assert metrics["bytes"] <= (int(name.split("-")[1]) if name.startswith("extend-") else 2600)
+        assert metrics["bytes"] <= (int(name.rsplit("-", 1)[1]) if trial["stage"] == "budget" else 2600)
         assert metrics["duplicate_bytes"] == 0
     for parent, child in (("paragraphs", "baseline"), ("baseline", "extend-3900"), ("baseline", "extend-5200")):
         facts = [[s] for s in by_name[parent]["spans"]]

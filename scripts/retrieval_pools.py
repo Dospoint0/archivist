@@ -1,11 +1,11 @@
-"""Round two, label-free evidence selection on frozen passages.
+"""Label-free evidence selection on frozen passages.
 
-Index: paragraph_order, finish_pool, balanced, table_priority, paragraph_trials,
+Index: paragraph_order, finish_pool, balanced, table_priority, supplements, paragraph_trials,
 context_trials, window_trials.
 """
 import re
 
-from scripts.retrieval_variants import Span, bm25, excerpt, expand, pack, paragraphs, segments
+from scripts.retrieval_variants import Span, bm25, clauses, excerpt, expand, pack, paragraphs, segments
 
 BUDGET = 2600
 
@@ -74,6 +74,27 @@ def table_priority(question, passages, sources):
             yield row
 
 
+def supplements(question, passages, sources, order, baseline, tables):
+    """In a locked baseline. Yield matched rows then alternative uses of the extra 1,300 bytes.
+
+    Clauses approximate premises without consulting reference labels. Keep global
+    backfill for simple questions and for candidates too large to fit.
+    """
+    blocks = list(paragraphs(passages, sources))
+    split = clauses(question, blocks, sources)
+    windows = list(segments(passages, sources, 5))
+    ranked = bm25(question, windows, sources)[0]
+    for name, additions in (
+        ("table", []),
+        ("clauses", split[:64] if split else []),
+        ("windows", ranked),
+        ("passages", passages),
+    ):
+        items = baseline + tables + additions + order
+        selected = pack(items, sources, "merge", budget=3900)
+        yield "budget", f"{name}-3900", finish_pool(selected, passages, sources, 3900)
+
+
 def paragraph_trials(question, passages, sources, order):
     """In baseline ranking. Out independent packing, clause and larger-budget comparisons."""
     original = pack(order, sources, "merge")
@@ -91,6 +112,7 @@ def paragraph_trials(question, passages, sources, order):
     for budget in (3900, 5200):
         larger = pack(baseline + order, sources, "merge", budget=budget)
         outputs.append(("budget", f"extend-{budget}", finish_pool(larger, passages, sources, budget)))
+    outputs.extend(supplements(question, passages, sources, order, baseline, tables))
     return outputs
 
 

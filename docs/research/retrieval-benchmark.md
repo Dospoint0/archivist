@@ -59,3 +59,51 @@ The `retrieved` input, frozen `original-jina` pool and exact round-one `paragrap
 | extend-3900, extend-5200 | Retain the packed baseline first, then add more ranked context up to the indicated byte ceiling. |
 
 Review `summary.csv` at 120/120. Compare each corpus and the two-fact subset independently. Prefer complete coverage, then weighted fact recall, inspecting losses and bytes used. The `text_` scores allow only uncovered whitespace, without dropping negation, punctuation or numbers. Paired columns prefixed `hits_` and `text_hits_` count questions against `baseline` under each scoring rule. Wins and losses count changes in fact count. Completed and lost_complete count transitions to and from full coverage. Inspect the actual spans in SQLite for substitutions that tie on counts. Larger budgets are a separate tradeoff. Treat the results as exploratory and review regressions before adopting a variant.
+
+## Round three — frozen supplements and wider search
+
+Run the frozen study with `.venv/bin/python -m scripts.benchmark_pools --cpu-only`. The four new 3,900-byte variants lock the exact baseline first, then try matching table rows. They spend the remaining space on global paragraphs (`table`), interleaved query clauses (`clauses`), ranked five-sentence windows (`windows`) or the original passages in retrieval order (`passages`). All finish with global paragraph backfill and the same whitespace repair. Clauses are an approximation to premises and have no access to labels. Unspent baseline space carries over.
+
+The **separate wider study** reads the full pinned corpus for each question, including chapters outside the frozen input. It uses an optional CPU-only [MiniLM cross-encoder](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/tree/233902d25c440f23af6f7d6e94d2946bac0bee0a) with the AVX2 quantized export. The measured environment had numpy 2.5.5, tokenizers 0.23.3 and onnxruntime 1.32.0. These are research dependencies only. With those available, prepare the local files once. The runner checks both SHA-256 hashes before loading.
+
+```sh
+mkdir -p tests/tmp/round3
+base=https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a
+curl -fL "$base/tokenizer.json" -o tests/tmp/round3/tokenizer.json
+curl -fL "$base/onnx/model_quint8_avx2.onnx" -o tests/tmp/round3/model_quint8_avx2.onnx
+.venv/bin/python -m scripts.benchmark_context
+.venv/bin/python -m scripts.benchmark_margins CONTEXT_RUN_ID
+```
+
+Replace CONTEXT_RUN_ID with the directory name printed by benchmark_context. Repeat either Python command to resume. The second reads only the saved rankings from the completed parent, validates its identity against the current inputs and scripts and writes an independent study. Both use the original SQLite checkpoint and CSV conventions. The progress counter refers to Jina only. MiniLM pair counts and truncated pairs are in each context trace under `ranks`. Long pairs truncate the document for scoring only. All evidence retains original source coordinates.
+
+- **Candidates.** Rank sliding five-sentence spans by BM25. Score the top 24 from the frozen passages separately. For wider search, deduplicate those 24 with the corpus top 24 and up to 16 interleaved corpus hits for compound questions. Sort by descending MiniLM logit. Each list uses batches of eight. Compare the lexical-only corpus top 24 separately.
+- **Expanded inputs.** Extend each frozen passage at both ends by 128, 256 or 384 characters within its file. At 384, compare adding wider ranked windows with the same margin, chapter openings, and rare word context. Take the first 1,050 characters of the first unseen chapter under each of BM25 and MiniLM, deduplicated. A chapter is seen if a frozen passage starts within its first 384 characters. For the least frequent query word occurring two to four times, add 400 characters on each side of every match, breaking ties alphabetically. These heuristics follow inspection of misses. Input unions indicate available evidence before packing.
+- **Budgets.** All bounded arms allow 16 excerpts and try frozen table matches before new candidates, then backfill from the frozen paragraph ranking. Locked arms put the baseline first. Frozen MiniLM stays inside the eight passages. Wider MiniLM uses raw windows, 128-character or 384-character margins. Combined prioritizes four expanded windows, then extra openings and rare matches, expanded passages and remaining windows. Passage-first starts with expanded passages before extras and windows.
+- **Sensitivity.** Repack the wider MiniLM ranking with margins from zero to 384. Try unexpanded ranked windows before paragraph backfill. Compare retaining the baseline with allowing replacement. Compact input unions omit wider windows entirely. They have a variable byte cost and are separate from bounded trials.
+
+Larger inputs may exceed the eventual inference context. These runs measure quotation coverage only. The fourteen negatives have no required facts. No method here demonstrates abstention, answer quality or memory use during generation.
+
+### Passage ordering and measured coverage
+
+The margin replay also tests passage order at larger budgets. Both arms start with unseen openings and rare matches. They try the eight original passages expanded by 384 characters, then the top four wider MiniLM windows with the same margin. The supported arm sorts expanded passages by the sum of reciprocal ranks of all overlapping MiniLM windows in the same file, retaining original order for ties. This comparison uses overlap merging without extra whitespace joins.
+
+All three CPU studies completed 120 questions each. Complete counts below allow missing whitespace only. The last column requires exact coverage including whitespace. The two-fact column is a subset of complete. Byte ceilings are UTF-8, with at most 16 items.
+
+| Variant | Mean bytes | D85 /72 | Babbage /34 | Two-fact /34 | Facts /140 | Complete /106 | Strict /106 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 2,577 | 38 | 23 | 9 | 85 | 61 | 56 |
+| table-3900 | 3,739 | 43 | 26 | 14 | 96 | 69 | 62 |
+| clauses-3900 | 3,716 | 41 | 26 | 13 | 96 | 67 | 59 |
+| windows-3900 | 3,894 | 45 | 27 | 15 | 104 | 72 | 67 |
+| passages-3900 | 3,872 | 49 | 26 | 15 | 102 | 75 | 70 |
+| locked-mini-3900 | 3,888 | 52 | 27 | 17 | 112 | 79 | 73 |
+| free-128-2600 | 2,591 | 58 | 29 | 20 | 119 | 87 | 87 |
+| locked-192-3900 | 3,888 | 62 | 29 | 22 | 123 | 91 | 91 |
+| free-192-3900 | 3,889 | 63 | 29 | 23 | 126 | 92 | 92 |
+| supported-10400 | 9,715 | 67 | 33 | 30 | 134 | 100 | 100 |
+| supported-13000 | 12,234 | 72 | 33 | 33 | 139 | 105 | 105 |
+| original-15600 | 14,742 | 69 | 34 | 33 | 137 | 103 | 103 |
+| supported-15600 | 14,616 | 72 | 34 | 34 | 140 | 106 | 106 |
+
+The free 2,600-byte arm lost baseline completion on alice-18. The free 3,900-byte arm lost no baseline completions, though it can replace individual spans. The 13,000-byte supported arm missed babbage-32. Packing is greedy, so independently increasing a budget can change the selected spans and lose a fact. A perfect in-sample quotation score is a ceiling on this metric. Validate the heuristics on unseen books and questions before drawing conclusions about generalization.
