@@ -1,6 +1,6 @@
 """Score the local expanded study and export question-level review data.
 
-Index: tokens, overlap, contains_phrase, responses, score, review, main.
+Index: tokens, overlap, contains_phrase, responses, score, review, paired, main.
 """
 import argparse
 import hashlib
@@ -13,8 +13,8 @@ from contextlib import closing
 from statistics import mean
 
 from scripts.benchmark_expanded import coverage
-from scripts.benchmark_expanded_answers import prompt
-from scripts.expanded_questions import ROOT, dataset
+from scripts.benchmark_expanded_answers import paths, prompt
+from scripts.expanded_questions import dataset
 from scripts.retrieval_variants import Span, excerpt
 
 
@@ -92,16 +92,41 @@ def review(db, docs, cases, *, compact=False):
                    **json.loads(usage), **answer, **score(case, rows, docs, answer["text"]))
 
 
+def paired(control, replay):
+    """In matched reviews. Out gains and losses, rejecting mismatched evidence or prompt lengths."""
+    counts = Counter()
+    for old, new in zip(control, replay, strict=True):
+        if any(old[k] != new[k] for k in ("id", "spans", "prompt_tokens")):
+            raise ValueError(f"Unmatched replay at case {old['id']}")
+        if not old["facts"]:
+            metrics = {"abstain": (old["unknown"], new["unknown"])}
+        else:
+            metrics = {"exact": (old["exact"], new["exact"]),
+                       "both": (old["exact"] and old["cited"], new["exact"] and new["cited"])}
+            if old["facts"] == 2:
+                metrics["pair"] = metrics["exact"]
+        for key, (before, after) in metrics.items():
+            if before != after:
+                counts[key + (" gained" if after else " lost")] += 1
+    return counts
+
+
 def main():
-    """In the local answer DB. Write review JSONL and print grouped totals including abstentions."""
+    """In the selected model and arm DB. Write review JSONL and print grouped totals including abstentions."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compact", action="store_true", help="Score the 3,900-byte comparison arm")
-    compact = parser.parse_args().compact
-    database = "compact.sqlite3" if compact else "answers.sqlite3"
-    export = "compact.jsonl" if compact else "review.jsonl"
-    with closing(sqlite3.connect((ROOT / database).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        results = list(review(db, *dataset(), compact=compact))
-    with (ROOT / export).open("w", encoding="utf-8") as out:
+    parser.add_argument("--4b", dest="large", action="store_true", help="Score frozen 4B replay")
+    args = parser.parse_args()
+    compact = args.compact
+    database, export = paths(compact, args.large)
+    fixtures = dataset()
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        results = list(review(db, *fixtures, compact=compact))
+    if args.large:
+        baseline, _ = paths(compact, False)
+        with closing(sqlite3.connect(baseline.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            print("vs 2B", paired(review(db, *fixtures, compact=compact), results))
+    with export.open("w", encoding="utf-8") as out:
         for row in results:
             print(json.dumps(row, ensure_ascii=False), file=out)
     for label, group in {

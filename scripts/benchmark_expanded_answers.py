@@ -1,6 +1,6 @@
 """Generate answers from the expanded offline retrieval study.
 
-Index: prompt, worker, monitor, generate, main.
+Index: paths, frozen, prompt, worker, monitor, generate, main.
 """
 import argparse
 import hashlib
@@ -15,10 +15,45 @@ from scripts import benchmark_gguf as bench
 from scripts import evidence_gpu as gpu
 from scripts.benchmark_expanded import MiniLM, coverage, evidence
 from scripts.expanded_questions import ROOT, dataset
-from scripts.retrieval_variants import excerpt
+from scripts.retrieval_variants import Span, excerpt
 
 MODEL = Path("models/gguf/Qwen3.5-2B-Q4_K_M.gguf")
 SHA = "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+LARGE_MODEL = MODEL.with_name("Qwen3.5-4B-Q4_K_M.gguf")
+LARGE_SHA = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+LOAD = dict(n_gpu_layers=-1, n_ctx=6144, n_batch=1024, n_ubatch=512)
+DECODE = dict(temperature=0, max_tokens=80, stop=["<|im_end|>", "<|endoftext|>"], seed=42)
+
+
+def paths(compact, large):
+    """In arm and model. Out checkpoint and review paths, preserving original 2B names."""
+    if not large:
+        if compact:
+            return ROOT / "compact.sqlite3", ROOT / "compact.jsonl"
+        return ROOT / "answers.sqlite3", ROOT / "review.jsonl"
+    arm = "compact" if compact else "wide"
+    config = json.dumps([LARGE_SHA, LOAD, DECODE, arm], sort_keys=True)
+    stem = f"4b-{arm}-{hashlib.sha256(config.encode()).hexdigest()}"
+    return ROOT / f"{stem}.sqlite3", ROOT / f"{stem}.jsonl"
+
+
+def frozen(compact, docs, cases):
+    """In study arm and fixtures. Out original evidence and longest case, rejecting drift before CUDA."""
+    baseline, _ = paths(compact, False)
+    selections, lengths = {}, {}
+    with closing(sqlite3.connect(baseline.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        for i, digest, raw, usage in source.execute("SELECT id,digest,spans,usage FROM outputs ORDER BY id"):
+            if not 0 <= i < len(cases):
+                raise ValueError(f"Unexpected case {i}")
+            rows = [Span(*row) for row in json.loads(raw)]
+            text = prompt(cases[i]["q"], rows, docs)
+            if hashlib.sha256(text.encode()).hexdigest() != digest:
+                raise ValueError(f"Baseline prompt mismatch for case {i}")
+            selections[i] = rows
+            lengths[i] = json.loads(usage)["prompt_tokens"]
+    if set(selections) != set(range(len(cases))):
+        raise ValueError("Incomplete baseline")
+    return selections, max(lengths, key=lengths.get)
 
 
 def prompt(question, rows, docs):
@@ -31,8 +66,8 @@ def prompt(question, rows, docs):
             "<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-def worker(pipe, jobs):
-    """In sealed prompts. Send outputs and timings over IPC, refusing CPU fallback."""
+def worker(pipe, jobs, model_path):
+    """In sealed prompts and verified weights. Send outputs and timings over IPC, refusing CPU fallback."""
     from archivist._cuda import preload_cuda12
 
     preload_cuda12()
@@ -40,15 +75,13 @@ def worker(pipe, jobs):
 
     if not llama_cpp.llama_supports_gpu_offload():
         raise RuntimeError("CUDA unavailable")
-    with closing(llama_cpp.Llama(model_path=str(MODEL), n_gpu_layers=-1, n_ctx=6144,
-                                 n_batch=1024, n_ubatch=512, verbose=False)) as model:
+    with closing(llama_cpp.Llama(model_path=str(model_path), **LOAD, verbose=False)) as model:
         pipe.send(None)
         for i, text in jobs:
             t = time.perf_counter()
-            if len(model.tokenize(text.encode(), special=True)) + 80 > 6144:
+            if len(model.tokenize(text.encode(), special=True)) + DECODE["max_tokens"] > LOAD["n_ctx"]:
                 raise ValueError(f"Prompt too large for case {i}")
-            out = model.create_completion(text, temperature=0, max_tokens=80,
-                                          stop=["<|im_end|>", "<|endoftext|>"], seed=42)
+            out = model.create_completion(text, **DECODE)
             pipe.send((i, out["choices"][0], out["usage"], time.perf_counter() - t))
 
 
@@ -77,13 +110,13 @@ def monitor(reader, proc, sampler):
         yield result, memory.attributable_observed_peak
 
 
-def generate(db, jobs, selections, hashes):
-    """In pending jobs and their identities. Isolate CUDA, save each response and release the lock."""
+def generate(db, jobs, selections, hashes, model_path):
+    """In pending jobs, identities and model path. Isolate CUDA, save each response and release the lock."""
     ctx = multiprocessing.get_context("spawn")
     with bench.gpu_lock(), gpu.device() as nvml:
         sampler = gpu.idle(nvml)
         reader, writer = ctx.Pipe(False)
-        proc = ctx.Process(target=worker, args=(writer, jobs))
+        proc = ctx.Process(target=worker, args=(writer, jobs, model_path))
         proc.start()
         writer.close()
         try:
@@ -104,18 +137,30 @@ def generate(db, jobs, selections, hashes):
 
 
 def main():
-    """In local files. Validate model and coverage before loading CUDA. Resume matching prompts only."""
+    """In model and arm flags. Validate weights, resume matching prompts and checkpoint outside pilots."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compact", action="store_true", help="Use the 3,900-byte comparison arm")
-    compact = parser.parse_args().compact
-    database = "compact.sqlite3" if compact else "answers.sqlite3"
-    with MODEL.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != SHA:
+    parser.add_argument("--4b", dest="large", action="store_true", help="Replay frozen 2B prompts with 4B")
+    parser.add_argument("--pilot", action="store_true", help="Check longest 4B prompt in memory only")
+    args = parser.parse_args()
+    if args.pilot and not args.large:
+        parser.error("--pilot requires --4b")
+    compact = args.compact
+    database, _ = paths(compact, args.large)
+    model_path, sha = (LARGE_MODEL, LARGE_SHA) if args.large else (MODEL, SHA)
+    with model_path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sha:
             raise ValueError("Answer model mismatch")
     docs, cases = dataset()
-    with closing(sqlite3.connect(ROOT / "retrieval.sqlite3")) as source:
-        selections = dict(evidence(source, docs, cases, MiniLM(ROOT.parent / "round3"), compact=compact))
-    with closing(sqlite3.connect(ROOT / database)) as db:
+    if args.large:
+        selections, longest = frozen(compact, docs, cases)
+        if args.pilot:
+            selections = {longest: selections[longest]}
+    else:
+        uri = (ROOT / "retrieval.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source:
+            selections = dict(evidence(source, docs, cases, MiniLM(ROOT.parent / "round3"), compact=compact))
+    with closing(sqlite3.connect(":memory:" if args.pilot else database)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS outputs(id integer primary key, digest text, spans text, "
                    "response text, usage text, seconds real, peak integer)")
         done = dict(db.execute("SELECT id,digest FROM outputs"))
@@ -130,10 +175,10 @@ def main():
             elif done[i] != hashes[i]:
                 raise ValueError(f"Changed prompt for case {i}")
         if jobs:
-            generate(db, jobs, selections, hashes)
-        if db.execute("SELECT COUNT(*) FROM outputs").fetchone()[0] != len(cases):
+            generate(db, jobs, selections, hashes, model_path)
+        if db.execute("SELECT COUNT(*) FROM outputs").fetchone()[0] != len(selections):
             raise RuntimeError("Incomplete generation")
-        print(f"All {len(cases)} answers saved")
+        print(f"All {len(selections)} answers saved")
 
 
 if __name__ == "__main__":

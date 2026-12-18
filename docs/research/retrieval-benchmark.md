@@ -162,3 +162,96 @@ For the paired comparison, run both `scripts.benchmark_expanded_answers` and `sc
 | Observed peak bytes | 2,092,826,624 | 2,076,049,408 |
 
 With compact evidence, 28 answerable cases gained exact match and nine lost it. Only one loss coincided with missing reference evidence. On the 255 cases fully covered in both arms, F1 increased from 0.502 to 0.607. Compact evidence improved answer and citation scores despite six retrieval misses. Abstention and two-part questions remain weak. Timings include prompt tokenization and completion, exclude model loading and retrieval, and overlap CPU replay. These are single-run diagnostics. Neither arm establishes production behavior.
+
+## Round five — answer size and source boundaries
+
+### Matched Qwen replay
+
+Use the completed round-four databases in place. Download [Unsloth's Qwen3.5 4B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf) to models/gguf/ with its original name. The runner checks SHA-256. The two GGUFs share the same token and merge tables. The 4B template also uses the empty thinking block for direct answers.
+
+The preflight estimate allowed 2.741 GB for the file, 0.201 GB for FP16 keys and values (eight attention layers, four KV heads of width 256, 6,144 positions), about 0.055 GB for recurrent state and 0.9 GB for compute buffers and runtime overhead, informed by the 2B peak. These are decimal estimates. The NVML guard observes allocations after they happen. Run each pilot on an idle GPU and check measured headroom before proceeding.
+
+```sh
+.venv/bin/python -m scripts.benchmark_expanded_answers --4b --compact --pilot
+.venv/bin/python -m scripts.benchmark_expanded_answers --4b --compact
+.venv/bin/python -m scripts.score_expanded --4b --compact
+```
+
+Omit --compact throughout for the wide arm. Each pilot uses the longest recorded prompt and an in-memory database. Full runs read the original spans in case order, verify reconstructed prompt hashes and checkpoint separately by arm, weight hash, load settings and decoding settings. Scoring compares spans and prompt lengths with the original read-only run. Keep the original runtime fixed for resumes.
+
+### Matched results
+
+All 296 prompts per arm matched the original hashes and token counts. The longest compact and wide pilots peaked at 3,701,342,208 and 3,734,896,640 bytes. No context or batch reduction was needed.
+
+| Metric | Compact 2B | Compact 4B | Wide 2B | Wide 4B |
+| --- | ---: | ---: | ---: | ---: |
+| Exact /261 | 83 | 194 | 64 | 179 |
+| Answerable token F1 | 0.596 | 0.862 | 0.500 | 0.836 |
+| Correct citation locations /261 | 221 | 236 | 141 | 174 |
+| Exact and cited /261 | 77 | 181 | 42 | 121 |
+| Both parts exact /35 | 6 | 23 | 4 | 20 |
+| Book cases exact /16 | 5 | 13 | 4 | 14 |
+| Negatives declined with standalone UNKNOWN /35 | 4 | 0 | 6 | 0 |
+| Token limit reached /296 | 7 | 0 | 19 | 0 |
+| Median seconds per case | 0.489 | 0.550 | 0.778 | 1.612 |
+| Summed seconds | 165.1 | 167.6 | 245.8 | 486.2 |
+| Observed peak bytes | 2,076,049,408 | 3,707,633,664 | 2,092,826,624 | 3,741,188,096 |
+
+Paired 4B gains/losses against 2B were 109/5 compact and 89/10 wide on exact with citation, 113/2 and 119/4 on exact, 17/0 and 16/0 on both parts exact, and 0/4 and 0/6 on negative abstentions. Compact 4B had the strongest joint score. Wide 4B had better book results (11 versus eight exact with correct locations). Treat timings as single runs with overlapping CPU work. Compact 4B averaged 8.9 completion tokens versus 16.8 for 2B. Similar total time does not establish equal decoding speed. The observed worst peak left 258,811,904 bytes under the cap with only the answer model on the GPU.
+
+### CPU reader control
+
+[Deepset MiniLM](https://huggingface.co/deepset/minilm-uncased-squad2/tree/934656cdda79824eabf503ed56e15c01ddbdbe3f) was trained on SQuAD 2.0. Save model.safetensors, config.json, tokenizer_config.json, special_tokens_map.json and vocab.txt from that revision under tests/tmp/expanded/reader/. Run `.venv/bin/python -m scripts.benchmark_reader` with PyTorch 2.15.0 and Transformers 5.27.0. Inspect reader.jsonl alongside compact.sqlite3. Each prediction stores the logit margin, one-based excerpt number and half-open source character offsets.
+
+This control changes the answering method. Split the provided question lines and score each against every compact excerpt independently. Use 384-token windows with 96-token overlap. Choose the highest start-plus-end score relative to that window's null score, limiting spans to 30 tokens. Abstain at a margin of zero or lower. Copy the selected substring and attach the excerpt number in code. This tests short extractive answers only. The original scorer checks citation location at excerpt granularity. It does not verify an explanation or establish that an excerpt entails an answer.
+
+### Why test a reader?
+
+On the compact 2B run, 109 answerable responses contained all target phrases and cited the right excerpts but missed exact match. Inclusion can also occur in an incorrect response. Among 226 single questions, 210 had an annotated answer in the first compact excerpt. These observations motivate testing boundaries and distractors separately. [Liu et al.](https://aclanthology.org/2024.tacl-1.9/) found sensitivity to context position in other QA settings. Here, rank and relevance are confounded.
+
+The reader reproduced all annotated start and end coordinates for 156/261 cases, including 10/16 book cases. Nine additional cases passed normalized exact match and excerpt citation checks. Relative to compact 2B, the reader gained 105 and lost 17 on exact plus citation, gained 18 and lost two on pairs, and gained 16 and lost two on negative abstention.
+
+The following exploratory sensitivity check reuses saved predictions. Pass the margin threshold to benchmark_reader.evaluate and require every part to exceed it. A partial abstention counts as declining a case in the last column.
+
+| Threshold | Exact and cited /261 | Negatives declined /35 | Answerable cases declined /261 |
+| ---: | ---: | ---: | ---: |
+| −4 | 169 | 11 | 3 |
+| 0 | 165 | 18 | 11 |
+| 4 | 157 | 23 | 35 |
+| 8 | 138 | 30 | 77 |
+
+[SQuAD 2.0](https://arxiv.org/abs/1806.03822) labels answerability for a paragraph. Our retrieval searches an article, so a negative label may miss an answer elsewhere. The reader has a training-domain advantage on 245 of 261 answerable cases. The 16 book questions are a small transfer check with no book negatives. [Kamath et al.](https://aclanthology.org/2020.acl-main.503/) describe confidence failures across domains. Before choosing a threshold, test new book and note questions with negatives checked against the full searchable source, and score inference and synthesis separately.
+
+### Limiting the CPU reader's search
+
+Run the reader again with `--leading` to write reader-leading.jsonl. Use only the first compact excerpt for single questions and the first two for pairs, with both excerpts available to each part. This exploratory variant followed inspection of rank and the first reader run.
+
+| Metric | All compact excerpts | Leading excerpts |
+| --- | ---: | ---: |
+| Complete evidence /261 | 255 | 242 |
+| Exact /261 | 171 | 178 |
+| Exact and cited /261 | 165 | 175 |
+| All literal coordinates correct /261 | 156 | 165 |
+| Answerable F1 | 0.764 | 0.786 |
+| Both parts exact /35 | 22 | 22 |
+| Book cases exact /16 | 11 | 11 |
+| Negatives declined /35 | 18 | 28 |
+| Answerable cases with any part declined /261 | 11 | 26 |
+| Sum of reader seconds /296 cases | 81.5 | 18.9 |
+
+Narrowing the search improved precision on this sample while removing reference evidence in 13 more cases. On the leading excerpts, lowering the threshold to −4 raised exact with citation to 181 but reduced negative abstentions to 21. The full compact reader produced identical predictions on a second pass (84.1 seconds). Both CPU variants used four threads with CUDA hidden. Timings omit model loading and retrieval and overlap other work. The loader reported two unused BERT pooler tensors and no missing QA weights.
+
+### What a citation check catches
+
+For compact 4B, parse the output with score_expanded.responses. Require one line per question, one valid citation per line and a nonempty case-sensitive substring of that cited excerpt for each stripped phrase. This accepts 226/261 answerable responses, including 173 of 181 exact and correctly located ones. It also accepts **28/35 negatives**. Six negative responses contain UNKNOWN alongside other text and fail the original standalone rule. Keep literal copying, evidence relevance and answerability as separate checks.
+
+Two post hoc simulations use the saved compact 4B and leading reader answers. They require no extra GPU inference.
+
+| Rule | Exact and cited /261 | Negatives declined /35 | Answerable cases declined /261 |
+| --- | ---: | ---: | ---: |
+| Keep 4B only when every reader margin exceeds zero | 168 | 28 | 26 |
+| Require positive margins and identical ordered normalized phrases, return the reader spans | 133 | 34 | 119 |
+
+For both rules, return UNKNOWN for the whole question on failure. For agreement, apply score_expanded.tokens to each phrase from responses and compare lists. Strict agreement declines nearly half the answerable cases. The simpler margin check loses seven exact and cited answers relative to the leading reader alone at the same negative abstention count. These simulations use the existing labeled sample and do not establish a deployment rule.
+
+For a follow-up outside SQuAD, [QASPER](https://allenai.org/data/qasper) provides full papers, unanswerable flags and supporting evidence. Evaluate source selection against its evidence labels and score short answers separately from free-form responses. This would test the transfer of both the reader and the abstention rule. No QASPER cases were used here.
