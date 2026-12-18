@@ -27,3 +27,7 @@ def search(question: str, index: SearchIndex, reranker: Ranker, *, top_k: int = 
 - **P-133.** A question that alone exceeds the reranker input limit raises `RankerError` ("question too long"). A chunk that doesn't fit together with the question is scored in consecutive token windows that each fit (no overlap, no dropped text); its score is the maximum window score.
 - **P-134.** `LlamaRanker` requires the context's pooling type to be rank; any other handle is rejected at construction with `RankerError`.
 - **P-135.** Tokenizer failures are wrapped in `RankerError` with the cause chained.
+
+## Reranker formats
+
+For models without a rerank template, use the vocabulary's BOS, EOS and separator flags. For the pinned Qwen3 Reranker 0.6B Q8, require the exact built-in rerank prompt and classifier labels in `yes`, `no` order. The first output scores relevance. Reject unknown or conflicting templates. Only the fixed prompt fragments can introduce special tokens. The question and each document are tokenized as plain text. Count all prompt fragments against every window's input limit (P-133).
