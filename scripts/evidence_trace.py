@@ -1,6 +1,6 @@
 """Offline provenance for the original GGUF draft and verification baseline.
 
-Index: candidate, ranked, resolve, RecordingModel, explicit_abstention,
+Index: candidate, ranked, passage_from_row, resolve, RecordingModel, explicit_abstention,
 verify_draft, run_draft.
 """
 
@@ -41,6 +41,11 @@ def ranked(sources: dict[str, str], passages: tuple[Passage, ...]) -> list[dict]
     return rows
 
 
+def passage_from_row(row):
+    """In saved slice. Out baseline passage without study-specific provenance fields."""
+    return Passage.model_validate({k: row[k] for k in ("file", "location", "text", "score")})
+
+
 def resolve(sources: dict[str, str], candidates: list[dict], chosen: list[str]) -> list[dict]:
     """In trusted candidate pool and model IDs. Out exact source slices. Reject ambiguous IDs or snapshot drift."""
     by_id = {row["id"]: row for row in candidates}
@@ -52,7 +57,7 @@ def resolve(sources: dict[str, str], candidates: list[dict], chosen: list[str]) 
     quotes = []
     for key in chosen:
         row = by_id[key]
-        passage = Passage.model_validate({k: row[k] for k in ("file", "location", "text", "score")})
+        passage = passage_from_row(row)
         exact = candidate(sources, passage, row["start"], row["end"])
         if exact["id"] != key or exact["sha256"] != row["sha256"] or exact["text"] != row["text"]:
             raise ValueError("source slice or snapshot changed")
@@ -101,14 +106,16 @@ def verify_draft(attempt: DraftAttempt, models: AskModels, sources: dict[str, st
     return held, failed
 
 
-def run_draft(question: str, index: SearchIndex, models: AskModels, sources: dict[str, str], trace: dict) -> None:
-    """In question and resident group. Out JSON trace in place. Mirror ask_once and retain attempts even on failure."""
+def run_draft(question: str, index: SearchIndex, models: AskModels, sources: dict[str, str], trace: dict,
+              *, found=None) -> None:
+    """In question, resident group and optional frozen search. Out JSON trace in place. Mirror ask_once and retain attempts even on failure."""
     trace.update(question=question, attempts=[], generation_ns=0, verification_ns=0)
-    start = perf_counter_ns()
-    try:
-        found = search(question, index, models.ranker, top_k=RETRIEVAL_K)
-    finally:
-        trace["retrieval_ns"] = perf_counter_ns() - start
+    if found is None:
+        start = perf_counter_ns()
+        try:
+            found = search(question, index, models.ranker, top_k=RETRIEVAL_K)
+        finally:
+            trace["retrieval_ns"] = perf_counter_ns() - start
     rows = trace["ranked"] = ranked(sources, found.passages)
     answer = Answer(summary="", claims=(), status="not_found", closest_note=found.closest_note)
     log = dict(raw=None, decisions=[], quotes=[], order=[])

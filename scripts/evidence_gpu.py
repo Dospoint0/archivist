@@ -1,6 +1,6 @@
 """Isolate CUDA residents and sample across load, index warmup and every question.
 
-Index: device, idle, guard (GPU checks), residents, ask, worker (child),
+Index: device, idle, guard (GPU checks), StudyBackend, residents, trial, ask, worker (child),
 monitor, run (parent owns SQLite and telemetry).
 """
 import ctypes
@@ -15,6 +15,8 @@ from time import perf_counter_ns
 from scripts import benchmark_gguf as bench
 from scripts import evidence_records as records
 from scripts.evidence_trace import run_draft
+from scripts.evidence_pool import freeze, replay
+from scripts.evidence_select import BinaryScorer, select
 
 
 @contextmanager
@@ -52,6 +54,17 @@ def guard(sampler):
         raise RuntimeError(f"observed GPU usage {peak} exceeds {bench.VRAM_CAP}")
 
 
+class StudyBackend(bench.LlamaCppBackend):
+    answer_handle = None
+
+    def load(self, profile, files, gpu_uuid):
+        """In manager load request. Out unchanged handle. Retain access only for resident answer scoring."""
+        handle = super().load(profile, files, gpu_uuid)
+        if "answer" in handle.roles:
+            self.answer_handle = handle
+        return handle
+
+
 @contextmanager
 def residents(group, uuid, files):
     """In verified GGUF group. Yield simultaneous ask models, closing all handles on exit."""
@@ -63,7 +76,7 @@ def residents(group, uuid, files):
     if not isinstance(getattr(llama_cpp.llama_cpp, "_lib", None), ctypes.CDLL):
         raise RuntimeError("native CUDA placement cannot be established")
     workload, candidates = group
-    backend = bench.LlamaCppBackend(bench.RUNTIME_ID, {c.profile.id: c.settings for c in candidates})
+    backend = StudyBackend(bench.RUNTIME_ID, {c.profile.id: c.settings for c in candidates})
     catalog = bench.Catalog(models=tuple(c.model for c in candidates),
                             profiles=tuple(c.profile for c in candidates), benchmarks=(),
                             policy=bench.load_catalog().policy)
@@ -72,10 +85,28 @@ def residents(group, uuid, files):
                 if c.profile.id == workload.embedding_profile_id}
     with bench.RuntimeManager(catalog, selection, backend, files) as manager:
         with bench.RuntimeModelSet(catalog, selection, manager, embedding_prefixes=prefixes).ask() as models:
-            yield models
+            yield models, backend.answer_handle.llama
 
 
-def ask(conn, models, jobs, sources, scratch, load_ns):
+def trial(conn, key, question, index, models, sources, scorer, trace):
+    """In pending job. Checkpoint retrieval before inference and replay across methods, passes and workers."""
+    qid = key[-1]
+    conn.send(("inputs", qid, None))
+    frozen = conn.recv()
+    trace["cached"] = frozen is not None
+    if frozen is None:
+        snapshot = freeze(question, index, models.ranker, sources)
+        conn.send(("inputs", qid, snapshot))
+        frozen = conn.recv()
+    trace.update(frozen)
+    found = replay(question, frozen, sources)
+    if key[1] == "draft":
+        run_draft(question, index, models, sources, trace, found=found)
+    else:
+        select(key, question, sources, frozen["pool"], models.answer, scorer, trace)
+
+
+def ask(conn, models, jobs, sources, scratch, load_ns, llama):
     """In isolated inputs. Send one trace per job, waiting for durable acknowledgement before continuing."""
     for name, questions in jobs.items():
         path = scratch / name
@@ -86,6 +117,7 @@ def ask(conn, models, jobs, sources, scratch, load_ns):
                 bench.initialize_index_runtime(scratch / "torchinductor")
                 bench.rebuild_index(path, models.embedding, docs, expected_marker=None)
                 index = opened.enter_context(bench.open_index(path, models.embedding))
+                scorer = BinaryScorer(llama)
                 run_draft("Who booked Blue for Tuesday?", index, models, sources[name], {})
             warmup_ns = perf_counter_ns() - start
             for key, question in questions:
@@ -93,7 +125,7 @@ def ask(conn, models, jobs, sources, scratch, load_ns):
                 with bench.worker_phase(conn, "run"):
                     start = perf_counter_ns()
                     try:
-                        run_draft(question, index, models, sources[name], trace)
+                        trial(conn, key, question, index, models, sources[name], scorer, trace)
                     except Exception as exc:
                         trace["error"] = repr(exc)
                     trace["elapsed_ns"] = perf_counter_ns() - start
@@ -119,9 +151,9 @@ def worker(conn, group, uuid, jobs, sources, scratch):
             with ExitStack() as stack:
                 with bench.worker_phase(conn, "load"):
                     start = perf_counter_ns()
-                    models = stack.enter_context(residents(group, uuid, files))
+                    models, llama = stack.enter_context(residents(group, uuid, files))
                     load_ns = perf_counter_ns() - start
-                ask(conn, models, jobs, sources, scratch, load_ns)
+                ask(conn, models, jobs, sources, scratch, load_ns, llama)
         except Exception as exc:
             conn.send(repr(exc))
         else:
@@ -148,6 +180,9 @@ def monitor(db, conn, pid, sampler):
             guard(sampler)
             phase = event.phase if event.edge == "begin" else None
             conn.send("sampled")
+            continue
+        if event[0] == "inputs":
+            conn.send(records.frozen(db, *event[1:]))
             continue
         key, trace = event
         memory = sampler.finish()

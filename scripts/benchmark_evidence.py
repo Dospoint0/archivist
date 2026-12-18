@@ -22,6 +22,8 @@ if __name__ == "__main__" or not __package__:
 from scripts import benchmark_gguf as bench
 from scripts import evidence_gpu as gpu
 from scripts import evidence_records as records
+from scripts import evidence_pool as pool
+from scripts import evidence_select as selectors
 
 RUNS = bench.ROOT / "tests/tmp/evidence"
 CHALLENGE = bench.FIXTURE.parent / "evaluation-challenge"
@@ -98,7 +100,8 @@ def manifest(pilot, sets, groups):
         """In: git arguments. Out: checkout bytes for revision and change identity. Fail on Git errors."""
         return subprocess.check_output(["git", *args], cwd=bench.ROOT)
 
-    files = ["benchmark_evidence.py", "evidence_gpu.py", "evidence_records.py", "evidence_trace.py"]
+    files = ["benchmark_evidence.py", "evidence_gpu.py", "evidence_records.py", "evidence_trace.py",
+             "evidence_pool.py", "evidence_select.py"]
     return dict(
         schema=records.SCHEMA, pilot=pilot, revision=git("rev-parse", "HEAD").decode().strip(),
         changes=git("status", "--porcelain", "-uno").decode().splitlines(),
@@ -107,13 +110,18 @@ def manifest(pilot, sets, groups):
         runtime=bench.runtime_identity().model_dump(mode="json"),
         inputs={name: data.hashes for name, data in sets.items()},
         profiles={c: [p.model_dump(mode="json") for p in candidates] for c, (_, candidates) in groups.items()},
-        warmup="index build and one draft: Who booked Blue for Tuesday?",
-        prompt="answer.py extractive v1", temperature=0, seed=0, top_k=bench.RETRIEVAL_K,
-        repeat="unchanged, draft has no candidate presentation",
-        work=[{"config": config, "method": "draft", "pass": n, "corpus": name,
+        warmup="index build, binary controls and one draft: Who booked Blue for Tuesday?",
+        prompt="answer.py extractive v1, Qwen IDs and binary v1",
+        limits=dict(bytes=pool.MAX_BYTES, items=pool.MAX_ITEMS, windows=pool.MAX_WINDOWS,
+                    window_bytes=pool.WINDOW_BYTES, chosen=selectors.CAP),
+        score_minimum=dict(top=selectors.MIN_TOP, item=selectors.MIN_ITEM),
+        temperature=0, seed=0, top_k=bench.RETRIEVAL_K,
+        repeat="frozen retrieval, passes 1/2 unchanged, pass 3 SHA256(qid:id) for ids/options only",
+        work=[{"config": config, "method": method, "pass": n, "corpus": name,
                "question_id": qid, **group}
               for config in groups for name, data in sets.items()
-              for n in range(1, 2 if pilot else 4) for qid, group in data.groups.items()])
+              for n in range(1, 2 if pilot else 4) for qid, group in data.groups.items()
+              for method in selectors.METHODS])
 
 
 def preflight(plan, groups):
@@ -201,7 +209,7 @@ def main(argv=None):
     plan = manifest(pilot, sets, groups)
     errors = preflight(plan, groups)
     if args.dry_run:
-        print(json.dumps(dict(questions=len(plan["work"]), corpora=plan["inputs"], method="draft",
+        print(json.dumps(dict(questions=len(plan["work"]), corpora=plan["inputs"], methods=selectors.METHODS,
                               configs=list(groups), passes=1 if pilot else 3, errors=errors,
                               files=sorted({"models/" + a.path for _, cs in groups.values() for c in cs for a in c.model.artifacts}),
                               device=plan.get("device")), indent=2))

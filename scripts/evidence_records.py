@@ -1,6 +1,6 @@
 """Transactional checkpoints for the evidence study.
 
-Index: create, resume, completed, save, fail, lookup, summary.
+Index: create, resume, frozen, completed, save, fail, lookup, summary.
 """
 
 import hashlib
@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-SCHEMA = 1
+SCHEMA = 2
 KEY = ("config", "method", "pass", "question_id")
 GROUP = ("config", "method", "pass", "corpus", "book", "kind")
 MATCH = "config=? AND method=? AND pass=? AND question_id=?"
@@ -48,6 +48,7 @@ def create(directory: Path, manifest: dict) -> sqlite3.Connection:
             BEGIN;
             PRAGMA user_version = {SCHEMA};
             CREATE TABLE identity (digest TEXT NOT NULL);
+            CREATE TABLE inputs (question_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
             CREATE TABLE work (
                 config TEXT NOT NULL, method TEXT NOT NULL,
                 pass INTEGER NOT NULL, question_id TEXT NOT NULL,
@@ -91,6 +92,15 @@ def resume(directory: Path, manifest: dict) -> sqlite3.Connection:
     except BaseException:
         db.close()
         raise
+
+
+def frozen(db, qid, snapshot=None):
+    """In question ID and optional first retrieval. Out saved inputs for reuse, refusing any overwrite."""
+    if snapshot is not None:
+        with db:
+            db.execute("INSERT INTO inputs VALUES (?,?)", (qid, _encode(snapshot)))
+    row = db.execute("SELECT snapshot FROM inputs WHERE question_id=?", (qid,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def completed(db: sqlite3.Connection) -> set[Key]:
