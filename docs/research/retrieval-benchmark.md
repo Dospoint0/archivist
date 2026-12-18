@@ -107,3 +107,58 @@ All three CPU studies completed 120 questions each. Complete counts below allow 
 | supported-15600 | 14,616 | 72 | 34 | 34 | 140 | 106 | 106 |
 
 The free 2,600-byte arm lost baseline completion on alice-18. The free 3,900-byte arm lost no baseline completions, though it can replace individual spans. The 13,000-byte supported arm missed babbage-32. Packing is greedy, so independently increasing a budget can change the selected spans and lose a fact. A perfect in-sample quotation score is a ceiling on this metric. Validate the heuristics on unseen books and questions before drawing conclusions about generalization.
+
+## Round four — expanded sources and answer generation
+
+The unit is one question or pair within **one known source**. Document selection across a library remains untested. Download the [SQuAD 2.0 development file](https://rajpurkar.github.io/SQuAD-explorer/dataset/dev-v2.0.json) as `tests/tmp/expanded/dev.json`. Use Project Gutenberg's UTF-8 cache editions [1342](https://www.gutenberg.org/cache/epub/1342/pg1342.txt), [1661](https://www.gutenberg.org/cache/epub/1661/pg1661.txt), [2701](https://www.gutenberg.org/cache/epub/2701/pg2701.txt) and [84](https://www.gutenberg.org/cache/epub/84/pg84.txt) in the same directory as `1342.txt`, `1661.txt`, `2701.txt` and `84.txt`. The script checks the reconstructed sample digest. Changed editions can invalidate offsets.
+
+Using the round-three MiniLM files and local Qwen3.5 2B Q4_K_M with the project's CUDA-enabled llama.cpp environment, run from the repository root with an idle GPU.
+
+```sh
+.venv/bin/python -m scripts.benchmark_expanded
+.venv/bin/python -m scripts.benchmark_expanded_answers
+.venv/bin/python -m scripts.score_expanded
+```
+
+The first two commands checkpoint each case in separate SQLite files in `tests/tmp/expanded/`. Restart with the same command. Keep a separate directory copy for changed inference settings or runtimes. The answer checkpoint checks the prompt hash and the loader verifies the model file. The scorer reads stored answers and writes `review.jsonl` with reference phrases, coordinates, answers, timing, telemetry and scores. Book coordinates use Python character offsets after newline normalization.
+
+### Sample and retrieval
+
+Seed 418 selects six single questions, one pair of questions and one impossible question per article across 35 articles. Four manually anchored questions per book add 16 cases. Every fifth article plus Moby-Dick and Frankenstein formed the initial validation split. Question pairs use a newline so missing or quoted punctuation cannot hide the second part. Two development queries were rerun after this correction. Labels and offsets were frozen before retrieval. Coverage requires at least one complete annotated answer span per fact at the correct location. This is a shorter target than round three's supporting quotations. A recovered answer string may lack enough context for reasoning.
+
+BM25 ranks all paragraphs in an article or 750-character book windows every 500 characters. MiniLM ranks the top 32. For pairs, add up to 24 lexical candidates per part, rerank the union independently for each part, then alternate results and skip duplicates. Expand by the specified margin in characters on both sides, then try unexpanded excerpts. Merge overlaps, cap at 16 excerpts and count UTF-8 bytes before numbering. Only the final method is in the replay command.
+
+| Allocation | Development /204 | Validation /57 | Facts /296 |
+| --- | ---: | ---: | ---: |
+| BM25, 3,900 bytes | 192 | 51 | 277 |
+| Joint MiniLM, 3,900 | 197 | 55 | 287 |
+| Separate MiniLM, 3,900 | 200 | 55 | 290 |
+| Two-sentence and passage rankings combined, 3,900 | 202 | 55 | 292 |
+| Separate, 128-character margin, 7,800 | 204 | 55 | 294 |
+| Separate, 32-character margin, 11,700 | 204 | 57 | 296 |
+
+The initial 7,800-byte selection missed the plague comparison and Ahab's reward. A follow-up sweep of margins and budgets used those validation results. The final row is therefore tuned on the expanded set. Larger tested budgets gave no further coverage gain. No claim of independent generalization follows from that result.
+
+### Answer test
+
+The model saw numbered excerpts and the question only. Generation used greedy decoding with a 6,144-token context and an 80-token response allowance. Each case ran once. The requested format was one short copied answer with an excerpt number per question or UNKNOWN for insufficient evidence. The scorer removes citations and normalizes English articles, ASCII punctuation, whitespace and case. Extra answers score zero. For pairs, missing lines get zero for that part and exact match requires both. F1 averages best token overlap per part. Citation location requires one valid citation per answer covering an annotated offset. It does not establish entailment. SQuAD negatives were labeled for their original paragraph. Other paragraphs in the expanded article may supply an answer, so abstention is agreement with the original label.
+
+For the paired comparison, run both `scripts.benchmark_expanded_answers` and `scripts.score_expanded` again with `--compact`. This uses the same rankings and prompt instructions with a 3,900-byte cap and no margin. It permits missing facts and writes `compact.sqlite3` and `compact.jsonl`. Both the margin and byte limit differ between arms. The comparison measures the whole evidence allocation. The relaxed inclusion diagnostic searches the entire normalized response for at least one contiguous reference phrase per fact, ignoring order, extra text and citations. A contradiction can still contain the target phrase.
+
+| Measure | 11,700 bytes | 3,900 bytes |
+| --- | ---: | ---: |
+| Complete evidence /261 | 261 | 255 |
+| Exact answers /261 | 64 | 83 |
+| Answerable token F1 | 0.500 | 0.596 |
+| All target phrases present /261 | 188 | 203 |
+| Correct citation locations /261 | 141 | 221 |
+| Exact with correct locations /261 | 42 | 77 |
+| Both parts exact /35 | 4 | 6 |
+| Book cases exact /16 | 4 | 5 |
+| Abstentions on negatives /35 | 6 | 4 |
+| Responses reaching token limit /296 | 19 | 7 |
+| Mean prompt tokens | 2,579 | 893 |
+| Summed generation job seconds | 245.8 | 165.1 |
+| Observed peak bytes | 2,092,826,624 | 2,076,049,408 |
+
+With compact evidence, 28 answerable cases gained exact match and nine lost it. Only one loss coincided with missing reference evidence. On the 255 cases fully covered in both arms, F1 increased from 0.502 to 0.607. Compact evidence improved answer and citation scores despite six retrieval misses. Abstention and two-part questions remain weak. Timings include prompt tokenization and completion, exclude model loading and retrieval, and overlap CPU replay. These are single-run diagnostics. Neither arm establishes production behavior.
