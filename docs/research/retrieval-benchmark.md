@@ -33,3 +33,29 @@ Use the printed directory under `tests/tmp/retrieval/`. Check `status.json` for 
 - `results.sqlite3` contains `SELECT qid, trace FROM results`. Each JSON trace includes question, corpus, trial spans, per-fact coverage, cached and new Jina scores for GPU runs, and aggregate timings. Reconstruct excerpts by slicing the pinned vault text. Inspect disagreements, particularly tables, negation and multiple premises. `manifest.json` records provenance and `jina.log` retains native diagnostics.
 
 For follow-up review, report paired gains and losses against the original per corpus, weighted and complete coverage, duplication and context cost. Separate changes in segmentation from reranking and larger budgets. Check the original text before interpreting differences as semantic improvements.
+
+## Round two — parallel evidence pools
+
+From the repository root, with the GPU idle, run
+
+```sh
+.venv/bin/python -m scripts.benchmark_pools
+```
+
+Repeat to resume. The same input, GPU, checkpoint, output and dry-run rules apply. One process owns SQLite and Jina. Three spawned workers evaluate CPU variants while the parent reranks paragraphs. Only the parent scores against references. Each checkpoint contains every method for one question. CPU-only runs omit `paragraph-jina`. The elapsed variant time includes concurrent GPU work, so do not add the two timings. This is an offline comparison, with no answer generation or changes to upstream retrieval.
+
+The `retrieved` input, frozen `original-jina` pool and exact round-one `paragraphs` method are controls. The new `baseline` ranks all passage-local paragraphs using BM25, takes the top 64 and merges overlapping spans within 16 items and 2,600 UTF-8 bytes. After packing, it rejoins selected neighbors across whitespace within a retrieved passage only when the gap fits. This preserves every selected character. The same final step applies to all new variants.
+
+| Method | Difference from baseline |
+| --- | --- |
+| reserved | Split compound questions on conjunctions or semicolons. Reserve equal item and byte shares per clause, then reuse spare capacity in global rank order. Simple questions retain the baseline. |
+| table | Prioritize retrieved semicolon rows whose leading number appears in the query, alongside their nearest detected heading. Missing rows remain missing. |
+| table-reserved | Prioritize table evidence before clause reservations and global backfill. |
+| eight | Reduce the item ceiling to eight. |
+| sentences-3 | Rank sliding three-sentence excerpts directly. |
+| interleaved | Alternate paragraph and three-sentence rankings, paragraphs first. |
+| expanded | Rank original sentence windows and expand lexical matches to their containing paragraph where possible. |
+| paragraph-jina | Rerank the same top 64 paragraphs with Jina, reusing identical question/text scores. |
+| extend-3900, extend-5200 | Retain the packed baseline first, then add more ranked context up to the indicated byte ceiling. |
+
+Review `summary.csv` at 120/120. Compare each corpus and the two-fact subset independently. Prefer complete coverage, then weighted fact recall, inspecting losses and bytes used. The `text_` scores allow only uncovered whitespace, without dropping negation, punctuation or numbers. Paired columns prefixed `hits_` and `text_hits_` count questions against `baseline` under each scoring rule. Wins and losses count changes in fact count. Completed and lost_complete count transitions to and from full coverage. Inspect the actual spans in SQLite for substitutions that tie on counts. Larger budgets are a separate tradeoff. Treat the results as exploratory and review regressions before adopting a variant.

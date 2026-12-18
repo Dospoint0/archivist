@@ -121,7 +121,7 @@ def evaluate(snapshot, sources, facts, corpus, models):
                         for stage, name, rows in outputs])
 
 
-def run(directory, config, sets, snapshots, candidate, nvml):
+def run(directory, config, sets, snapshots, candidate, nvml, evaluator=evaluate):
     """In validated workload. Commit all alternatives together per question and resume missing IDs."""
     keys = {}
     for name, data in sets.items():
@@ -147,7 +147,7 @@ def run(directory, config, sets, snapshots, candidate, nvml):
                         if qid in done:
                             continue
                         print(f"[{len(done)+1}/{total}] {qid}", end=" ", flush=True)
-                        trace = evaluate(snapshots[qid], data.sources, keys[qid], name, models)
+                        trace = evaluator(snapshots[qid], data.sources, keys[qid], name, models)
                         with db:
                             db.execute("INSERT INTO results VALUES(?,?)", (qid, encode(trace)))
                         done.add(qid)
@@ -158,8 +158,8 @@ def run(directory, config, sets, snapshots, candidate, nvml):
             export(db, directory, total)
 
 
-def main():
-    """In CLI flags. Run all methods by default. Repeating the command resumes the same experiment."""
+def main(evaluator=evaluate, extra_scripts=()):
+    """In CLI flags and study evaluator. Bind additional method files to the run. Repeating the command resumes the same experiment."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", default=SOURCE)
     parser.add_argument("--cpu-only", action="store_true", help="separate replay without fresh Jina scoring")
@@ -171,6 +171,8 @@ def main():
     candidate = None if args.cpu_only else bench.load_candidates()["jina-tiny"]
     with bench.gpu_lock() if candidate else nullcontext(), gpu.device() if candidate else nullcontext() as nvml:
         config = identity(source, digest, snapshots, plan, candidate, nvml)
+        for script in extra_scripts:
+            config["scripts"][script] = bench.sha256(Path(__file__).with_name(script + ".py").read_bytes())
         directory = OUTPUT / hashlib.sha256(encode(config).encode()).hexdigest()[:20]
         if args.dry_run:
             if nvml:
@@ -179,7 +181,7 @@ def main():
                     raise RuntimeError("Cannot initialize CUDA")
             print(f"{len(snapshots)} questions | {directory}")
             return
-        run(directory, config, sets, snapshots, candidate, nvml)
+        run(directory, config, sets, snapshots, candidate, nvml, evaluator)
         print(f"Complete | {directory / 'summary.csv'}")
 
 

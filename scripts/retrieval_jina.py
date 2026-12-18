@@ -35,11 +35,13 @@ def resident(candidate, nvml):
         yield LlamaRanker(handle.llama, input_limit=profile.roles[0].limit.max_input), sampler
 
 
-def rerank(snapshot, sources, ranker, sampler):
+def rerank(snapshot, sources, ranker, sampler, *, candidates=None):
     """In frozen scores and unseen spans. Out shared finite scores and new pair count. Abort on GPU problems."""
     scores = {span(row): row["score"] for row in snapshot["windows"]}
     cached = {excerpt(sources, r): score for r, score in scores.items()}
-    missing = {span(row): excerpt(sources, span(row)) for row in snapshot["unscored"]}
+    if candidates is None:
+        candidates = map(span, snapshot["unscored"])
+    missing = {r: excerpt(sources, r) for r in candidates}
     texts = list(dict.fromkeys(text for text in missing.values() if text not in cached))
     for index in range(0, len(texts), 16):
         batch = texts[index:index + 16]
