@@ -44,3 +44,14 @@ def test_babbage_labels():
                 assert heading == "# " + ref["heading"]
                 assert ref["quote"].strip() and ref["quote"] in body, row["id"]
         assert (row["kind"] == "multi") == (len(files) > 1), row["id"]
+
+
+def test_evidence_study_question_snapshots():
+    """In: raw JSONL bytes. Out: assert hashes to catch changes to measured prompts or keys."""
+    expected = {
+        "evaluation": "50d38f6e2b46588122f6704ffe3a58b7c4697a62da0aee0ca1ba0b7876c8722a",
+        "evaluation-challenge": "1a85cfc8c9a641afda8df1d83b834c42346d75c20de91df532901bdd879b4164",
+    }
+    for folder, digest in expected.items():
+        questions = ROOT.parent / folder / "questions.jsonl"
+        assert hashlib.sha256(questions.read_bytes()).hexdigest() == digest, folder
