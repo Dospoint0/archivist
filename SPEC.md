@@ -96,7 +96,7 @@ A local assistant that answers questions about a folder of personal notes, built
 | D73 | v1 supports NVIDIA GPUs (CUDA) only. AMD, Intel and Apple GPUs and machines without a GPU get a clear "not supported yet" message (Q-CAT-2, CAT-7). | Focus on the target hardware; see D66. |
 | D74 | Hardware detection uses nvidia-ml-py (VRAM, driver) and psutil (RAM, CPU) (Q-CAT-3, CAT-8). | BSD-licensed, standard tools. |
 | D75 | Model files are downloaded on first run, after the user confirms, from Hugging Face into the app-data models folder, and their hash is verified. `ARCHIVIST_MODELS_DIR` points to pre-downloaded files instead (Q-CAT-4, CAT-9). | D6: no connection needed after setup. |
-| D76 | While answering, the embedding model, reranker and answer model are loaded together, so together they must fit the 4 GB budget (Q-CAT-5; extends D70). | Owner clarification. |
+| D76 | While answering, embedding, reranking and both extractive readers run on CPU. Only Qwen3.5 4B runs on GPU and stays resident across questions. Keep the 4,000,000,000-byte GPU cap. Ingest remains sequential with 2B extraction and summaries, 0.8B vision plus projector, and faster-whisper small. | Owner decision 2026-12-19. This fixed CLI preset takes precedence over earlier placement and ranking defaults including D36, D37, D63, D65, D70 and D72. |
 | D77 | The model-based support check (D17) is enabled for an answer model only if it measurably improves sourcing accuracy on the evaluation set (Q-CAT-6, CAT-12). | "Capable enough" defined by measurement. |
 | D78 | PDF companions mark pages with visible headings `## Page N` (physical, 1-based), linkable from citations (Q-PDF-1, PDF-2). | Exact-page citations (D38). |
 | D79 | Mixed PDFs are decided per page: pages without a text layer go to the scan converter; one companion per PDF (Q-PDF-2, PDF-3). | One file per source (D11). |
@@ -191,7 +191,11 @@ Retrieval combines keyword search, semantic search and the link graph, so both i
 3. Rerank the candidates with a small reranker on llama.cpp (D34).
 4. Pass the top passages to the answer model (Answer generation).
 
-## Answer generation
+## Default evidence answers
+
+The [current preset](docs/research/no-switch.md) searches once, requires both CPU readers to propose evidence and uses Qwen to resolve disagreement and check the chosen passage. Return the original indexed excerpt with its source. Omit unsupported lines and mark a partial result when some lines survive. Decline when none survive. This supersedes draft and quote generation for default CLI queries. Complex prose remains a benchmark task.
+
+## Answer generation for injected draft models
 
 The answer model writes only from retrieved passages, and no claim reaches the user without a verified source (D4, D38).
 

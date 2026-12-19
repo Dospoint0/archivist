@@ -101,7 +101,9 @@ def _never(*args, **kwargs):
     pytest.fail("unexpected model load, transfer, or setup")
 
 
-def test_shipped_catalog_fails_closed_without_ranked_proof(tmp_path, monkeypatch):
+def test_unconfigured_catalog_fails_closed_without_ranked_proof(tmp_path, monkeypatch):
+    empty = Catalog(models=(), profiles=(), benchmarks=(), policy=assembly.load_catalog().policy)
+    monkeypatch.setattr(assembly, "load_catalog", lambda: empty)
     monkeypatch.setattr(assembly, "probe_hardware", _hardware)
     monkeypatch.setattr(assembly, "resolve_model_store", _never)
     monkeypatch.setattr(assembly, "download_models", _never)

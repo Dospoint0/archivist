@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from archivist.convert.audio import SpeechModel, Transcription
     from archivist.convert.image import VisionResult
     from archivist.engine import AskModels
+    from archivist.evidence import EvidenceSelector
     from archivist.types import Claim
 
 __all__ = ["LlamaEmbedding", "LlamaTextModel", "LlamaVision", "RuntimeModelSet"]
@@ -458,8 +459,10 @@ class RuntimeModelSet:
 
     def __init__(
         self, catalog: Catalog, selection: Selection, manager: RuntimeManager, *,
+        selector: EvidenceSelector | None = None,
         embedding_prefixes: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
+        self._selector = selector
         self._profiles = {profile.id: profile for profile in catalog.profiles}
         self._ingest = {choice.role: choice.profile_id for choice in selection.ingest}
         self._ask = selection.ask
@@ -572,12 +575,20 @@ class RuntimeModelSet:
                 answer_model = LlamaTextModel(answer_loan, answer, "answer")
                 ranker = _Ranker(rank_loan, reranker)
                 try:
-                    yield AskModels(cached, ranker, answer_model, support_check=check)
+                    select = None
+                    if self._selector is not None:
+                        def select(question: str, texts: tuple[str, ...]) -> int:
+                            """In retrieved text. Out checked ID within this loan or a typed failure."""
+                            with _backend(answer.id, "select indexed evidence"):
+                                return self._selector.select(answer_loan.get().llama, question, texts)
+
+                    yield AskModels(cached, ranker, answer_model, support_check=check, select=select)
                 finally:
                     ranker._expire()
 
     def close(self) -> None:
         self._manager.close()
+        self._selector = None
 
 
 def _support_check(loan: _Loan, profile: Profile) -> Any:

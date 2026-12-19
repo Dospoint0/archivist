@@ -1,5 +1,7 @@
 # Model catalog, hardware probe and runtime — contract
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). The exact shipped catalog digest selects the fixed profiles independently of the ranked evidence rules below. The pinned release fingerprint covers profiles, artifacts, settings and runtime builds. Only embedding and reranking enable `cpu_retrieval`, disabling GPU layers and operation and KQV offload. The CPU readers are verified auxiliary answer assets. Ranked catalogs retain their own selection and fit rules.
+
 Public Python surface: `archivist.catalog`. Read [common.md](common.md) first. This is a contract, not an implementation or a benchmark result. SPEC takes precedence: D5, D16, D35–D36, D41, D61, D64–D66, D70, D72–D77; also D31, D37, D63, D67, D71, D84, D93 and sweep S-4, S-5, S-12, S-13, S-20, S-21, S-26, S-28. P-100–P-119 below are provisional for lead integration.
 
 ## CAT-1. Catalog and model roles

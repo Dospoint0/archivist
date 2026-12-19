@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Hashable, Iterable
@@ -556,11 +557,34 @@ def _extraction_filter(
     return allowed
 
 
+def is_preset(catalog: Catalog) -> bool:
+    """In validated metadata. Out exact shipped identity to isolate fixed selection from ranking."""
+    return hashlib.sha256(catalog.model_dump_json().encode()).hexdigest() == (
+        "2ee2292022a54bc0a9e2062b72eb9b1e3ac6adfeee50404abeb26c3813ac2720"
+    )
+
+
+def _preset_selection(catalog: Catalog, hardware: HardwareInfo) -> SelectionResult:
+    """In pinned profiles and host. Reserve the full cap for GPU work without inventing fit rows."""
+    gpu = max(hardware.gpus, key=lambda device: device.free_vram_bytes, default=None)
+    if gpu is None or gpu.free_vram_bytes < _VRAM_BUDGET_BYTES:
+        issue = SelectionIssue(code="no_compatible_fit", role=None,
+                               detail="The fixed preset requires 4,000,000,000 free NVIDIA VRAM bytes.")
+        return SelectionResult(selection=None, issues=(issue,))
+    ids = {item.role: p.id for p in catalog.profiles for item in p.roles}
+    ask = AnswerGroup(embedding_profile_id=ids["embedding"], reranker_profile_id=ids["reranker"],
+                      answer_profile_id=ids["answer"], support_check=False)
+    ingest = tuple(RoleChoice(role=role, profile_id=ids[role]) for role in _INGEST_SCOPES)
+    return SelectionResult(selection=Selection(gpu_uuid=gpu.uuid, ingest=ingest, ask=ask), issues=())
+
+
 def select_models(catalog: Catalog, hardware: HardwareInfo) -> SelectionResult:
-    """Choose the best ranked ask workload with a complete ingest plan on its GPU."""
+    """In catalog and hardware. Out the shipped preset or a complete ranked plan for other catalogs."""
     hardware_issue = _hardware_issue(hardware)
     if hardware_issue is not None:
         return SelectionResult(selection=None, issues=(hardware_issue,))
+    if is_preset(catalog):
+        return _preset_selection(catalog, hardware)
     ranker = _Ranker(catalog, hardware)
     ask = ranker.rank("ask")
     if not ask.options:
@@ -624,7 +648,7 @@ def select_models(catalog: Catalog, hardware: HardwareInfo) -> SelectionResult:
 def load_catalog() -> Catalog:
     """Read packaged metadata without probing, loading models, or using the network.
 
-    The shipped ``unconfigured`` policy fields are placeholders, not evidence.
+    The fixed preset leaves unused ranking fields unconfigured.
     """
     metadata = files("archivist").joinpath("_catalog.json")
     return Catalog.model_validate_json(metadata.read_bytes())

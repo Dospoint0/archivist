@@ -1,5 +1,7 @@
 # Audio converter and speech benchmark
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). The fixed preset provisions faster-whisper small FP16 for the audio batch. The comparison below remains research history.
+
 SPEC D61, D63, D76, D81–D85. Module `archivist.convert.audio`, Python. See common.md. D63 chooses the default speech backend only after measurement; both adapters remain testable. No model downloads, disk writes or child processes in the converter or adapters. Engine passes previously downloaded local assets.
 
 ```python
