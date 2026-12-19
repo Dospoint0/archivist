@@ -38,3 +38,67 @@ Replay 5aff1b073a934114afebdb85466ca26d re-ran the options selector of evidence 
 | Median selection ms, answerable | 1,788 | 1,893 |
 
 Paired over trials, complete support gained 9 and lost 3 (all 9 gains on D85 Alice: questions 11, 13 and 17; the losses were Babbage question 26 in all three passes). Unanswerable abstention lost 5 and gained none. By corpus, complete support went from 15 to 24 /216 on D85 and from 9 to 6 /102 on Babbage. The trained template mostly removes the original model's near-blanket abstention (269 → 68 answerable abstentions), but more than half of its new answers miss every reference fact, and it answers more negatives. This is one model and prompt on 120 questions, not an isolated training effect or a release benchmark. Neither selector is close to usable by this strict measure.
+
+## Placement comparison, 2026-12-19
+
+One pass per arm on the RTX 4070 Laptop, in CPU, resident, switch order. Each rebuilt separate indexes for the 12-question D85 smoke and [72 original personal-note cases](../../tests/fixtures/evaluation-notes/README.md). All used Qwen3 Embedding Q8 (1024/480), jina-tiny Q8, Qwen3.5 Q4_K_M (4096 context, 512 output), application search at eight passages and the existing extractive draft, retry and verification path. CPU retrieval uses four threads per model and leaves 4B on GPU. Switching keeps the index open, unloads both GPU retrievers before loading 4B, then unloads 4B and restores retrieval every question. A first switching trial stopped on its second query due to a stale embedding callback. The corrected trial restarted at the first question. Only complete trials count.
+
+| Mean seconds over 84 questions unless indicated | Resident GPU 2B | CPU retrieval + GPU 4B | GPU switching 4B |
+| --- | ---: | ---: | ---: |
+| Initial model load, once | 2.96 | 4.22 | 1.48 |
+| Book index build, once | 10.22 | 245.24 | 10.21 |
+| Note index build, once | 0.57 | 6.17 | 0.56 |
+| Search including reranking | 0.73 | 0.38 | 0.80 |
+| Release retrieval and load answer | 0 | 0 | 2.23 |
+| Draft, retries, verification and tracing | 8.03 | 8.33 | 8.31 |
+| Response, books only | 17.68 | 18.01 | 19.65 |
+| Response, notes only | 7.28 | 7.16 | 9.96 |
+| Response, pooled | 8.76 | 8.71 | 11.35 |
+| Median response, pooled | 8.64 | 5.95 | 9.23 |
+| Release answer and restore retrieval | 0 | 0 | 1.21 |
+| Ready for next question, pooled | 8.76 | 8.71 | 12.56 |
+| Sampled peak bytes | 3,166,568,448 | 3,609,067,520 | 3,609,067,520 |
+
+Responses include the first query and exclude initial load and index builds. Switching starts with retrieval alone. CPU retrieval averaged 0.27 s on notes versus 0.72 s resident, but 1.03 s on books versus 0.83 s resident. CPU 4B finished 0.6% faster overall than resident 2B, too close to establish a speed advantage. Switching took 29.5% longer to respond and 43.3% longer to be ready again than resident 2B. Different draft lengths and retry counts affect these comparisons. No repetitions or cache controls. The NVML guard found no contention or cap breach. Sampling targets 10 ms with observed gaps up to 99 ms. Neither experimental 4B placement satisfies the simultaneous all-GPU D76 requirement.
+
+All three retrieved 11/12 book facts and 58/60 note facts. No book answer survived verification. A complete result requires accepted quotes covering every annotated span in the right files. This measures evidence coverage, not semantic correctness. An explicit decline is a final empty claims list. Rejected or invalid drafts can also leave no answer.
+
+| Personal notes | Resident 2B | CPU retrieval 4B | Switching 4B |
+| --- | ---: | ---: | ---: |
+| Retried /72 | 64 | 52 | 51 |
+| Answered /48 answerable | 5 | 17 | 17 |
+| Complete evidence /48 | 4 | 14 | 15 |
+| Answered incorrectly /24 unanswerable | 4 | 7 | 7 |
+| Explicitly declined /24 | 10 | 15 | 15 |
+| Other empty results /24 | 10 | 2 | 2 |
+
+For example, the CPU retrieval 4B run returned the exact sentence “Samir covers Sundays.” when asked about Mondays. Source fidelity alone did not establish relevance.
+
+### Matched short-answer control
+
+Use MiniLM's leading BM25 note independently for each question line. All 84 line selections matched the saved reader inputs. Use the [expanded study](retrieval-benchmark.md#matched-qwen-replay) short-answer prompt, greedy decoding and standalone GGUF settings for Qwen. One numbered source makes citation selection trivial. Both parts must be exact after normalization and cite the correct file. This control bypasses application drafting and verification.
+
+| Personal notes | MiniLM CPU | Qwen 2B | Qwen 4B |
+| --- | ---: | ---: | ---: |
+| Exact and cited singles /36 | 29 | 18 | 31 |
+| Both parts exact and cited /12 | 9 | 2 | 8 |
+| Total exact and cited /48 | 38 | 20 | 39 |
+| Strict declines /24 | 13 | 2 | 0 |
+| Additional literal UNKNOWN [1] /24 | — | 6 | 19 |
+| Summed seconds | 1.50 | 10.95 | 16.77 |
+
+The strict Qwen score requires UNKNOWN alone. Counting the extra citation as a formatting error gives 8/24 and 19/24 as a post hoc diagnostic. No runtime change. MiniLM time includes BM25, Qwen time excludes it, and all exclude model loading. The previous MiniLM scores are reused. These small synthetic samples do not establish performance on a real vault.
+
+### Reproduction
+
+Use the existing GGUF artifacts and the pinned 4B weights from the expanded study. Start with a fresh results directory and an idle GPU. Commands run locally from the repository root.
+
+```sh
+for arm in cpu resident switch; do
+  .venv/bin/python -m scripts.benchmark_placement tests/tmp/placement "$arm" || exit 1
+done
+.venv/bin/python -m scripts.score_placement tests/tmp/placement
+.venv/bin/python -m scripts.benchmark_notes_qwen tests/tmp/placement
+```
+
+Raw outputs for this comparison are local under tests/tmp/placement2. The short-answer SQLite files contain one row per question line. The placement JSONL files contain one row per case, including attempts, ranked passages and stage timings.
