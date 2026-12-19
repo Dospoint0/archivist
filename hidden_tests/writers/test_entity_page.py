@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from writers_helpers import (
     DASH, MODEL, SEP, T1, W, body_of, check, check_text, check_true, ent, expected_file,
     fact, result, split_generated,
@@ -112,12 +114,19 @@ def test_page_pdf_audio_and_txt_anchors(v):
     check("Mention lines with page/timestamp/heading anchors", [r.file for r in rs], expected, got)
 
 
-def test_anchor_special_characters_become_spaces(v):
-    v.put("n.md", "x\n")
+def test_unsafe_wikilink_anchor_uses_exact_markdown_fragment(v):
+    v.put("n.md", "## A^B\nAda won.\n")
     r = result("n.md", [ent("Ada")], [fact("Ada", "n.md", "2026-01-01", "Ada won.", heading="A^B")])
     v.sync(put=[r])
     got = [ln for ln in body_of(v.read("_Ada.md")).split("\n") if ln.startswith("- ")]
-    check("'^' in an anchor becomes a space", r, [mline("2026-01-01", "Ada won.", f"[[n.md#A B|n {SEP} A B]]")], got)
+    parsed = [
+        match.group(1) or match.group(2)
+        for line in got
+        if line.startswith(mline("2026-01-01", "Ada won.", ""))
+        if (match := re.search(r"\[[^]]+\]\((?:<([^>]+)>|([^()]+))\)$", line))
+    ]
+    check("Markdown citation percent-encodes the exact heading (D97)", (r, got),
+          ["n.md#A%5EB"], parsed)
 
 
 def test_case_insensitive_merge_and_earliest_display_name(v):

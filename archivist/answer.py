@@ -156,6 +156,7 @@ def draft_attempt(
     model: AnswerModel,
     *,
     failed_claims: Sequence[Claim] = (),
+    retry_no_claims: bool = False,
     extractive: bool = False,
 ) -> DraftAttempt:
     """Draft claims and retain their selected chunks without verifying support."""
@@ -163,6 +164,8 @@ def draft_attempt(
         raise TypeError("question must be a str")
     if not isinstance(extractive, bool):
         raise TypeError("extractive must be a bool")
+    if not isinstance(retry_no_claims, bool):
+        raise TypeError("retry_no_claims must be a bool")
     _check_sequence(passages, Passage, "passages")
     _check_sequence(failed_claims, Claim, "failed_claims")
     if not question.strip() or not any(p.text.strip() for p in passages):
@@ -179,6 +182,12 @@ def draft_attempt(
         "passages": rows,
         "failed_claims": [claim.model_dump(mode="json") for claim in failed_claims],
     }
+    if retry_no_claims:
+        payload["retry_reason"] = "previous draft had no claims"
+        system += (
+            " The previous draft contained no claims. Recheck the passages for "
+            "a supported answer; do not invent a claim if the evidence is insufficient."
+        )
     user = ""
     fitted: list[Passage] = []
     for index, passage in enumerate(passages):

@@ -432,7 +432,155 @@ fn read_versioned_json<T: for<'de> Deserialize<'de>>(
 }
 
 // ---------------------------------------------------------------------------
-// Manifest (P-17, P-47)
+// Manifest (P-17, P-47, D58)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionRemoval {
+    section: String,
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionReplacement {
+    section: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CorrectionHeaderValue {
+    Text(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionState {
+    baseline_body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_accepted_hash: Option<String>,
+    #[serde(default)]
+    user_managed_aliases: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<CorrectionRemoval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacements: Vec<CorrectionReplacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    header: Vec<(String, CorrectionHeaderValue)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mention_rules: Vec<(String, CorrectionRemoval)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alias_rules: Vec<CorrectionRemoval>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    companion_entities: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias_rows: Option<Vec<(String, Vec<String>)>>,
+}
+
+impl CorrectionState {
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let value = serde_json::from_str(json).map_err(|err| err.to_string())?;
+        Self::from_value(value)
+    }
+
+    fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        // Serde structs can otherwise deserialize positional arrays as well as
+        // objects. In the manifest every correction record must be an object.
+        if !value.is_object() {
+            return Err("correction must be an object".into());
+        }
+        for field in ["removals", "replacements", "alias_rules"] {
+            if value[field]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| !item.is_object()))
+            {
+                return Err(format!("correction {field} must contain only objects"));
+            }
+        }
+        if value["mention_rules"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get(1).is_none_or(|rule| !rule.is_object()))
+        }) {
+            return Err(
+                "correction mention_rules must contain pairs of a string and an object".into(),
+            );
+        }
+        let state: Self = serde_json::from_value(value).map_err(|err| err.to_string())?;
+        check_correction_hash(state.source_fingerprint.as_deref(), "source_fingerprint")?;
+        check_correction_hash(state.last_accepted_hash.as_deref(), "last_accepted_hash")?;
+        for replacement in &state.replacements {
+            check_correction_hash(
+                replacement.source_fingerprint.as_deref(),
+                "replacement source_fingerprint",
+            )?;
+        }
+        let removals = state
+            .removals
+            .iter()
+            .chain(state.alias_rules.iter())
+            .chain(state.mention_rules.iter().map(|(_, rule)| rule));
+        for removal in removals {
+            if let Some(source) = &removal.source {
+                let windows_drive =
+                    matches!(source.as_bytes(), [a, b':', ..] if a.is_ascii_alphabetic());
+                if source.is_empty()
+                    || source.contains('\\')
+                    || windows_drive
+                    || split_relative(source).is_none()
+                {
+                    return Err(
+                        "correction removal source must be a vault-relative file path".into(),
+                    );
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+fn check_correction_hash(hash: Option<&str>, field: &str) -> Result<(), String> {
+    if hash.is_some_and(|hash| {
+        !hash.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }) {
+        return Err(format!(
+            "correction {field} must be sha256: plus 64 lowercase hex digits"
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_correction<'de, D>(deserializer: D) -> Result<Option<CorrectionState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(CorrectionState::from_value)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,18 +595,59 @@ pub struct ManifestRecord {
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_ns: Option<i64>,
+    /// Optional D58 metadata; manifests without it retain the v1 shape.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_correction"
+    )]
+    pub correction: Option<CorrectionState>,
+}
+
+pub type ManifestEntries = BTreeMap<String, ManifestRecord>;
+pub type RetiredCorrections = BTreeMap<String, CorrectionState>;
+
+fn deserialize_retired_corrections<'de, D>(deserializer: D) -> Result<RetiredCorrections, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(identity, value)| {
+            let state = CorrectionState::from_value(value).map_err(|err| {
+                serde::de::Error::custom(format!("retired correction for {identity:?}: {err}"))
+            })?;
+            Ok((identity, state))
+        })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ManifestFile {
+pub struct ManifestFile {
     version: u64,
-    files: BTreeMap<String, ManifestRecord>,
+    pub files: ManifestEntries,
+    /// D58 suppression rules for logical files deleted under D102. They do
+    /// not confer ownership or participate in scan classification.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_retired_corrections"
+    )]
+    pub retired_corrections: RetiredCorrections,
 }
 
-pub type Manifest = BTreeMap<String, ManifestRecord>;
+impl Default for ManifestFile {
+    fn default() -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            files: ManifestEntries::new(),
+            retired_corrections: RetiredCorrections::new(),
+        }
+    }
+}
 
-fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+fn validate_manifest(manifest: &ManifestEntries) -> Result<(), String> {
     for (path, record) in manifest {
         if path.is_empty() || split_relative(path).is_none() {
             return Err(format!("invalid path {path:?}"));
@@ -484,27 +673,40 @@ fn is_symlink(path: &Path) -> bool {
 /// Read `<root>/.archivist/manifest.json`; a missing file is an empty
 /// manifest. A symlinked `.archivist` or `manifest.json` is never followed
 /// and counts as absent (P-45).
-pub fn load_manifest(root: &Path) -> Result<Manifest, CoreError> {
+pub fn load_manifest(root: &Path) -> Result<ManifestFile, CoreError> {
     check_root(root)?;
     let app_dir = root.join(APP_DIR);
     let path = app_dir.join(MANIFEST_FILE);
     if is_symlink(&app_dir) || is_symlink(&path) {
-        return Ok(Manifest::new());
+        return Ok(ManifestFile::default());
     }
     let file: Option<ManifestFile> =
         read_versioned_json(&path, "manifest").map_err(CoreError::Manifest)?;
-    let manifest = file.map(|f| f.files).unwrap_or_default();
-    validate_manifest(&manifest)
+    let manifest = file.unwrap_or_default();
+    validate_manifest(&manifest.files)
+        .and_then(|()| validate_retired_corrections(&manifest.retired_corrections))
         .map_err(|msg| CoreError::Manifest(format!("manifest {}: {msg}", path.display())))?;
     Ok(manifest)
+}
+
+fn validate_retired_corrections(retired: &RetiredCorrections) -> Result<(), String> {
+    if retired.contains_key("") {
+        return Err("retired correction identity must not be empty".into());
+    }
+    Ok(())
 }
 
 /// Atomically write the manifest, creating `<root>/.archivist/` if needed.
 /// Refuses (writing nothing) when `.archivist` exists but isn't a real
 /// folder, e.g. a symlink (P-45).
-pub fn save_manifest(root: &Path, files: Manifest) -> Result<(), CoreError> {
+pub fn save_manifest(
+    root: &Path,
+    files: ManifestEntries,
+    retired_corrections: RetiredCorrections,
+) -> Result<(), CoreError> {
     let _guard = write_lock();
     check_root(root)?;
+    validate_retired_corrections(&retired_corrections).map_err(CoreError::Manifest)?;
     let app_dir = root.join(APP_DIR);
     let not_folder = || {
         CoreError::Manifest(format!(
@@ -529,6 +731,7 @@ pub fn save_manifest(root: &Path, files: Manifest) -> Result<(), CoreError> {
     let file = ManifestFile {
         version: FORMAT_VERSION,
         files,
+        retired_corrections,
     };
     write_atomic(&app_dir.join(MANIFEST_FILE), &to_json(&file)?)?;
     Ok(())
@@ -605,7 +808,7 @@ fn is_excluded_component(name: &str, include_hidden: bool) -> bool {
 fn probe_source(
     resolver: &mut Resolver,
     rel: &str,
-    manifest: &Manifest,
+    manifest: &ManifestEntries,
     include_hidden: bool,
 ) -> Probe {
     let Some(parts) = split_relative(rel) else {
@@ -674,7 +877,7 @@ pub fn commit_state(
 ) -> Result<(), CoreError> {
     let _guard = write_lock();
     check_root(root)?;
-    let manifest = load_manifest(root)?;
+    let manifest = load_manifest(root)?.files;
     let mut files = load_state(state_path)?.unwrap_or_default();
     let mut resolver = Resolver::new(root, nfc);
     for (rel, expected) in entries {
@@ -814,7 +1017,7 @@ pub fn scan(
     nfc: Nfc,
 ) -> Result<ScanOutput, CoreError> {
     check_root(root)?;
-    let manifest = load_manifest(root)?;
+    let manifest = load_manifest(root)?.files;
     let state = load_state(state_path)?;
     let (mut candidates, mut walk_errors) = walk(root, include_hidden);
     normalize_all(

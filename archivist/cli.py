@@ -1,4 +1,4 @@
-"""Command-line front end (D33, S-21..S-26): status, sync, ask, chat, probe.
+"""Command-line front end (D33, S-21..S-26): status, sync, ask, chat, probe, setup.
 
 The engine runs in-process (S-22). Tests replace `make_engine` and `app_data_dir`.
 """
@@ -165,7 +165,7 @@ def status(root: Annotated[Optional[str], typer.Argument(help="Notes folder (def
     try:
         with make_engine() as engine:
             result = engine.status(path)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     scan = result.scan
@@ -212,11 +212,13 @@ def sync(
         with make_engine() as engine:
             first = not engine.has_synced(path)
             before = engine.status(path)
+            if before.scan.stale:
+                _err(_stale_line(before.scan))
             if first and before.underscore_names:
                 _err(_underscore_warning(before.underscore_names))
             _err(f"Syncing {path} …")
             report = engine.sync(path, include_hidden=include_hidden)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     typer.echo(
@@ -251,7 +253,7 @@ def ask(
             if state.scan.stale:
                 _err(_stale_line(state.scan))
             answer = engine.ask(path, question)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     _save_last_root(path)
     typer.echo(answer.model_dump_json() if as_json else _render(answer))
@@ -280,7 +282,7 @@ def chat(root: Annotated[Optional[str], typer.Argument(help="Notes folder (defau
                     continue
                 typer.echo(_render(engine.ask(path, question)))
                 typer.echo("")
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
 
 
@@ -295,7 +297,7 @@ def probe(
     try:
         hardware = catalog.probe_hardware()
         result = catalog.select_models(catalog.load_catalog(), hardware)
-    except (ArchivistError, OSError) as exc:
+    except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     typer.echo(f"NVIDIA: {hardware.nvidia_status}" + (f" ({hardware.nvidia_detail})" if hardware.nvidia_detail else ""))
     if hardware.driver_version:
@@ -321,6 +323,55 @@ def probe(
         role = f" ({issue.role})" if issue.role else ""
         typer.echo(f"- {issue.code}{role}: {issue.detail}")
     raise typer.Exit(EXIT_ERROR)
+
+
+@app.command()
+def setup(
+    yes: Annotated[bool, typer.Option("--yes", help="Approve the displayed download plan.")] = False,
+) -> None:
+    """Verify local models or explicitly install missing proven model files."""
+    from archivist.model_assembly import complete_setup, plan_setup
+    from archivist.runtime import DownloadConsent
+
+    data_dir = app_data_dir()
+    try:
+        plan = plan_setup(data_dir)
+    except (ArchivistError, OSError, RuntimeError) as exc:
+        raise _fail(exc) from exc
+
+    typer.echo(f"Model setup: {plan.purpose}")
+    typer.echo(f"Model folder: {plan.store.root}")
+    if plan.store.mode == "predownloaded":
+        typer.echo("Using the read-only ARCHIVIST_MODELS_DIR override.")
+    for artifact in plan.files:
+        typer.echo(f"- {artifact.path} ({artifact.size_bytes} bytes)")
+        typer.echo(f"  {artifact.url}")
+        typer.echo(f"  {artifact.sha256}")
+    typer.echo(f"Total download: {plan.total_bytes} bytes")
+
+    consent = None
+    if plan.files:
+        if not yes:
+            if not typer.get_text_stream("stdin").isatty():
+                _err('No files downloaded. Run "archivist setup --yes" to approve the displayed plan.')
+                raise typer.Exit(EXIT_ERROR)
+            try:
+                approved = typer.confirm("Download exactly these files?", default=False, err=True)
+            except typer.Abort:
+                approved = False
+            if not approved:
+                _err("Setup cancelled; no files downloaded.")
+                raise typer.Exit(EXIT_ERROR)
+        consent = DownloadConsent(plan=plan, approved=True)
+        _err("Downloading and verifying model files …")
+    else:
+        _err("Verifying local model files …")
+
+    try:
+        verified = complete_setup(data_dir, plan, consent)
+    except (ArchivistError, OSError, RuntimeError) as exc:
+        raise _fail(exc) from exc
+    typer.echo(f"Verified {len(verified)} model file(s).")
 
 
 if __name__ == "__main__":

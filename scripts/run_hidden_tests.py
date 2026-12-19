@@ -27,15 +27,17 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.xml"
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-m", "pytest", str(target), "-q", "-p", "no:cacheprovider",
              f"--junitxml={report}"],
             cwd=ROOT, capture_output=True, text=True,
         )
-        if not report.exists():
-            print("pytest did not produce a report (collection or import error).")
+        try:
+            tree = ET.parse(report)
+        except (OSError, ET.ParseError):
+            print("pytest did not produce a readable report.")
+            print((result.stderr or result.stdout)[-MAX_MSG:])
             return 1
-        tree = ET.parse(report)
 
     total = passed = 0
     failures = []
@@ -60,7 +62,10 @@ def main() -> int:
     print(f"{passed}/{total} passed, {len(failures)} failed, {skipped} skipped")
     for test_id, text in failures:
         print(f"\nFAIL {test_id}\n{text}")
-    return 0 if not failures else 1
+    if result.returncode and not failures:
+        print(f"pytest exited with code {result.returncode}.")
+        print((result.stderr or result.stdout)[-MAX_MSG:])
+    return 0 if result.returncode == 0 and passed > 0 and not failures else 1
 
 
 if __name__ == "__main__":

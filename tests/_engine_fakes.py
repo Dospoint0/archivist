@@ -40,9 +40,12 @@ class FakeExtraction(FakeLLM):
     def __init__(self, names=("Grimble", "Smaug", "Fairnilee")):
         super().__init__()
         self.names = names
+        self.requests = []  # full request payloads, including D58 exclusions
 
     def complete_json(self, system, user, *, schema, max_tokens):
-        text = json.loads(user)["text"]
+        request = json.loads(user)
+        self.requests.append(request)
+        text = request["text"]
         self.calls.append(text)
         entities = []
         for name in self.names:
@@ -122,15 +125,16 @@ class FakeSpeech:
 class FakeVision:
     model_id = "fake-vlm"
 
-    def __init__(self, fail_on=()):
+    def __init__(self, fail_on=(), text="Grimble the innkeeper keeps a blue lantern."):
         self.fail_on = fail_on
+        self.text = text
         self.calls = 0
 
     def transcribe(self, image):
         self.calls += 1
         if self.calls in self.fail_on:
             return VisionResult(text="", description="")  # converter raises ConversionError
-        return VisionResult(text="Grimble the innkeeper keeps a blue lantern.")
+        return VisionResult(text=self.text)
 
 
 # --- index ------------------------------------------------------------------------------

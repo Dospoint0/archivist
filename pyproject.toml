@@ -19,7 +19,7 @@ dependencies = [
     "pydantic>=2,<3",
     "platformdirs>=4,<5",
     "pymupdf>=1.24,<2",
-    "txtai>=9,<10",
+    "txtai==9.15.0", # Index persistence adapter is tested against this format
     "llama-cpp-python==0.3.19",
     "nvidia-cuda-runtime-cu12==12.4.*; sys_platform == 'linux'",
     "nvidia-cublas-cu12==12.4.*; sys_platform == 'linux'",

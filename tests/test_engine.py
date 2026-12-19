@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+from contextlib import contextmanager
+from datetime import UTC, datetime
 
 import pytest
 
 from _engine_fakes import (
     STORES,
     FakeAnswer,
+    FakeIndex,
     FakeModels,
     FakeVision,
     components,
     make_vault,
     tree,
+    write_png,
 )
+from archivist import engine as engine_module
 from archivist.engine import Components, Engine, extractive_check, read_settings
-from archivist.errors import ArchivistError
+from archivist.errors import ArchivistError, IndexCompatibilityError
+from archivist.runtime import ModelRuntimeError
+from archivist.scan import ScanError
 from archivist.types import Citation, Claim, Location
 
 
@@ -172,6 +180,39 @@ def test_index_failure_commits_nothing(tmp_path):
     assert len(engine.status(root).scan.new) == 5
 
 
+def test_first_index_fault_can_retry_when_injected_open_created_the_directory(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("The yellow house needs a new roof.")
+    fail = True
+
+    class OpeningIndex(FakeIndex):
+        def update(self, changed, deleted):
+            if fail:
+                raise ModelRuntimeError("embedding runtime stopped")
+            super().update(changed, deleted)
+
+    def open_index(directory, profile):
+        directory.mkdir(parents=True, exist_ok=True)
+        return OpeningIndex(directory, profile)
+
+    def new_engine():
+        return Engine(Components(models=FakeModels(), scan_dpi=72, open_index=open_index),
+                      data_dir=tmp_path / "data")
+
+    with new_engine() as engine:
+        with pytest.raises(ModelRuntimeError, match="embedding runtime stopped"):
+            engine.sync(root)
+        assert (engine.vault_dir(root) / "index").is_dir()
+        assert not engine.has_synced(root)
+    fail = False
+    with new_engine() as engine:
+        report = engine.sync(root)
+        assert report.errors == ()
+        assert report.created == ("note.md",)
+        assert not engine.status(root).scan.stale
+
+
 def test_runtime_failure_propagates_and_commits_nothing(tmp_path):
     root = make_vault(tmp_path / "vault")
     engine, _ = make(tmp_path, FakeModels(broken={"embedding"}))
@@ -181,6 +222,40 @@ def test_runtime_failure_propagates_and_commits_nothing(tmp_path):
     # Generated files written before the failure stay recorded in the manifest.
     manifest = json.loads((root / ".archivist" / "manifest.json").read_text(encoding="utf-8"))
     assert "lore.pdf.md" in manifest["files"]
+
+
+@pytest.mark.parametrize("role", ["summarizer", "embedding"])
+def test_context_enter_error_aborts_even_if_it_is_an_archivist_error(tmp_path, role):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("Plain note with no entity names.")
+    models = FakeModels()
+
+    @contextmanager
+    def broken():
+        raise ArchivistError(f"cannot enter {role}")
+        yield  # pragma: no cover
+
+    setattr(models, role, broken)
+    engine, _ = make(tmp_path, models)
+    with pytest.raises(ArchivistError, match=f"cannot enter {role}"):
+        engine.sync(root)
+    assert not engine.has_synced(root)
+
+
+@pytest.mark.parametrize("method", ["count_messages", "complete_json"])
+def test_summarizer_preserves_runtime_error(tmp_path, method):
+    root = make_vault(tmp_path / "vault")
+    models = FakeModels()
+
+    def broken(*args, **kwargs):
+        raise ModelRuntimeError("summary runtime failed")
+
+    setattr(models.summary_model, method, broken)
+    engine, _ = make(tmp_path, models)
+    with pytest.raises(ModelRuntimeError, match="summary runtime failed"):
+        engine.sync(root)
+    assert not engine.has_synced(root)
 
 
 def test_include_hidden_is_stored_and_used(tmp_path):
@@ -235,7 +310,380 @@ def test_missing_converter_companion_is_recreated(tmp_path):
     assert models.borrows[0] == "image"
 
 
+def test_clean_sync_retries_index_after_generated_only_repair(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("The great yellow house needs more bricks.")
+    data = tmp_path / "data"
+    first = Engine(components(), data_dir=data, now=lambda: datetime(2025, 1, 1, tzinfo=UTC))
+    assert first.sync(root).errors == ()
+    (root / "vault.md").unlink()
+    failed = Engine(components(fail_update=True), data_dir=data,
+                    now=lambda: datetime(2025, 1, 2, tzinfo=UTC))
+    report = failed.sync(root)
+    assert report.repaired == ("vault.md",)
+    assert [issue.step for issue in report.errors] == ["index"]
+    assert first.status(root).scan.stale
+    assert first.status(root).scan.new == first.status(root).scan.missing == ()
+    assert first.sync(root).errors == ()
+    assert not first.status(root).scan.stale
+    index_dir = first.vault_dir(root) / "index"
+    summary, _ = STORES[str(index_dir)]["vault.md"]
+    assert "2025-01-02" in summary.text
+
+
+def test_clean_sync_repopulates_missing_index(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    assert engine.sync(root).errors == ()
+    index_dir = engine.vault_dir(root) / "index"
+    expected = set(STORES.pop(str(index_dir)))
+    assert index_dir.parent == engine.vault_dir(root) and index_dir.name == "index"
+    shutil.rmtree(index_dir)
+    assert engine.status(root).scan.stale
+    models.borrows.clear()
+    assert engine.sync(root).errors == ()
+    assert set(STORES[str(index_dir)]) == expected
+    assert models.borrows == ["embedding"]
+    assert not engine.status(root).scan.stale
+
+
+def test_incompatible_index_kept_if_rebuild_fails_and_bad_record_is_retried(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    marker = None
+    incompatible = False
+    failed = False
+
+    class ManagedFake(FakeIndex):
+        def update(self, changed, deleted):
+            nonlocal marker
+            super().update(changed, deleted)
+            marker = "publication-1"
+
+    def open_index(folder, profile):
+        if incompatible:
+            raise IndexCompatibilityError("incompatible index")
+        return ManagedFake(folder, profile)
+
+    def rebuild(folder, profile, docs, *, expected_marker):
+        nonlocal marker
+        assert expected_marker == marker
+        if failed:
+            raise ArchivistError("rebuild intentionally failed")
+        with_index = FakeIndex(folder, profile)
+        with_index.update(docs, tuple(with_index.docs))
+        with_index.close()
+        marker = "publication-2"
+
+    engine = Engine(Components(
+        models=FakeModels(), scan_dpi=72, open_index=open_index,
+        index_marker=lambda folder: marker, rebuild_index=rebuild,
+    ), data_dir=tmp_path / "data")
+    assert engine.sync(root).errors == ()
+    index_dir = engine.vault_dir(root) / "index"
+    before = STORES[str(index_dir)].copy()
+    live = index_dir / "last-publication"
+    live.write_text("previous index bytes")
+    incompatible = failed = True
+    (root / "extra.md").write_text("A new note with some extra information.")
+    assert [i.step for i in engine.sync(root).errors] == ["index"]
+    assert live.read_text() == "previous index bytes"
+    assert marker == "publication-1" and STORES[str(index_dir)] == before
+    record = index_dir.parent / "indexed.json"
+    record.write_text("[]")
+    failed = False
+    assert engine.sync(root).created == ("extra.md",)
+    assert marker == "publication-2"
+    assert "extra.md" in STORES[str(index_dir)]
+    assert json.loads(record.read_text())["marker"] == marker
+
+
+def test_cross_engine_publication_invalidates_cached_index(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    marker = 0
+    opened = []
+
+    class ManagedFake(FakeIndex):
+        def update(self, changed, deleted):
+            nonlocal marker
+            super().update(changed, deleted)
+            marker += 1
+
+    def open_index(folder, profile):
+        opened.append(ManagedFake(folder, profile))
+        return opened[-1]
+
+    def new_engine():
+        return Engine(Components(
+            models=FakeModels(), scan_dpi=72, open_index=open_index,
+            index_marker=lambda path: str(marker) if marker else None,
+        ), data_dir=tmp_path / "data")
+
+    with new_engine() as writer, new_engine() as reader:
+        assert writer.sync(root).errors == ()
+        reader.ask(root, "Who gave the lantern quest?")
+        cached = opened[-1]
+        (root / "campaign" / "session1.md").unlink()
+        assert writer.sync(root).errors == ()
+        reader.ask(root, "Who gave the lantern quest?")
+        assert cached.closed and opened[-1] is not cached
+
+
+def test_sync_reads_physical_names_and_indexes_logical_paths(tmp_path):
+    root = tmp_path / "vault"
+    folder = root / "Cafe\u0301"
+    folder.mkdir(parents=True)
+    (folder / "re\u0301sume\u0301.md").write_text("Grimble gave the party a quest.")
+    write_png(folder / "map.png")
+    engine, _ = make(tmp_path)
+
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.created == ("Café/map.png", "Café/résumé.md")
+    assert (folder / "map.png.md").is_file()
+    assert {"Café/résumé.md", "Café/map.png.md"} <= STORES[str(engine.vault_dir(root) / "index")].keys()
+
+
+@pytest.mark.parametrize("replace_parent", [False, True])
+def test_sync_does_not_reopen_replaced_path_through_a_symlink(tmp_path, monkeypatch, replace_parent):
+    root = tmp_path / "vault"
+    folder = root / "sub"
+    folder.mkdir(parents=True)
+    note = folder / "test.md"
+    note.write_text("This is ordinary input.")
+    outside = tmp_path / "other"
+    outside.mkdir()
+    secret = outside / "test.md"
+    secret.write_text("Grimble is outside the vault.")
+    snapshot = engine_module.writers.snapshot
+    switched = False
+
+    def switching_snapshot(*args, **kwargs):
+        nonlocal switched
+        result = snapshot(*args, **kwargs)
+        if not switched:
+            switched = True
+            if replace_parent:
+                note.unlink()
+                folder.rmdir()
+                folder.symlink_to(outside, target_is_directory=True)
+            else:
+                note.unlink()
+                note.symlink_to(secret)
+        return result
+
+    monkeypatch.setattr(engine_module.writers, "snapshot", switching_snapshot)
+    engine, models = make(tmp_path)
+    report = engine.sync(root)
+    assert report.created == ()
+    assert any(issue.path == "sub/test.md" and issue.step == "read" for issue in report.errors)
+    assert models.extraction_model.calls == []
+    assert list(outside.iterdir()) == [secret]
+
+
+def test_manifest_is_not_written_when_vault_root_is_replaced(tmp_path, monkeypatch):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("There is no entity in this note.")
+    outside = tmp_path / "other"
+    outside.mkdir()
+    moved = tmp_path / "old-vault"
+
+    def replace_root(*args, **kwargs):
+        assert root.parent == tmp_path and root.name == "vault" and not moved.exists()
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        raise ArchivistError("test replaced the root")
+
+    monkeypatch.setattr(engine_module.writers, "write", replace_root)
+    engine, _ = make(tmp_path)
+    with pytest.raises(ArchivistError, match="notes folder changed"):
+        engine.sync(root)
+    assert list(outside.iterdir()) == []
+    assert not (moved / ".archivist").exists()
+
+
+def test_read_errors_do_not_turn_into_source_or_index_deletions(tmp_path, monkeypatch):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    (root / "new.md").write_text("This new note should wait until scanning works.")
+    before = tree(root)
+    state = engine.state_path(root).read_bytes()
+    docs = STORES[str(engine.vault_dir(root) / "index")].copy()
+    scan = engine_module.scan
+
+    def unreadable(*args, **kwargs):
+        return scan(*args, **kwargs).model_copy(update={
+            "errors": (ScanError(path="campaign", message="permission denied"),),
+        })
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine_module, "scan", unreadable)
+        report = engine.sync(root)
+    assert [(issue.path, issue.step) for issue in report.errors] == [("campaign", "scan")]
+    assert tree(root) == before
+    assert engine.state_path(root).read_bytes() == state
+    assert STORES[str(engine.vault_dir(root) / "index")] == docs
+    assert engine.sync(root).created == ("new.md",)
+
+
+def test_report_does_not_claim_newer_unprocessed_source(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    note = root / "note.md"
+    note.write_text("Original sentence describes a yellow house.")
+    engine, models = make(tmp_path)
+    complete = models.extraction_model.complete_json
+
+    def edit_during_extraction(*args, **kwargs):
+        note.write_text("This new sentence describes a green house.")
+        return complete(*args, **kwargs)
+
+    models.extraction_model.complete_json = edit_during_extraction
+    report = engine.sync(root)
+    assert report.created == ()
+    assert any(issue.path == "note.md" and issue.step == "read" for issue in report.errors)
+    assert engine.status(root).scan.new == ("note.md",)
+    doc, _ = STORES[str(engine.vault_dir(root) / "index")]["note.md"]
+    assert "yellow house" in doc.text and "green house" not in doc.text
+
+
+def test_ancestor_summary_failure_leaves_nested_changes_and_deletions_pending(tmp_path):
+    root = tmp_path / "vault"
+    folder = root / "child"
+    folder.mkdir(parents=True)
+    note = folder / "update.md"
+    gone = folder / "gone.md"
+    note.write_text("An unremarkable note about a yellow house.")
+    gone.write_text("A text note that will be removed.")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    note.write_text("An unremarkable note about a green house.")
+    gone.unlink()
+    complete = models.summary_model.complete_json
+
+    def fail_root_only(system, user, **kwargs):
+        if json.loads(user).get("folder") == "":
+            return "not JSON"
+        return complete(system, user, **kwargs)
+
+    models.summary_model.complete_json = fail_root_only
+    report = engine.sync(root)
+    assert (report.updated, report.deleted) == ((), ())
+    assert [(issue.path, issue.step) for issue in report.errors] == [("", "summarize")]
+    models.summary_model.complete_json = complete
+    report = engine.sync(root)
+    assert (report.updated, report.deleted) == (("child/update.md",), ("child/gone.md",))
+
+
+def test_deleted_latest_mention_triggers_entity_summary(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "2025-01-01.md").write_text("Grimble owns the shop.")
+    latest = root / "2025-01-02.md"
+    latest.write_text("Grimble sold the shop.")
+    engine, models = make(tmp_path)
+    complete = models.summary_model.complete_json
+
+    def summarize_latest(system, user, **kwargs):
+        facts = json.loads(user).get("facts")
+        return json.dumps({"summary": facts[0]["text"]}) if facts else complete(system, user, **kwargs)
+
+    models.summary_model.complete_json = summarize_latest
+    assert engine.sync(root).errors == ()
+    page = root / "_Grimble.md"
+    assert "**Status:** Grimble sold the shop." in page.read_text()
+    latest.unlink()
+    assert engine.sync(root).deleted == ("2025-01-02.md",)
+    assert "**Status:** Grimble owns the shop." in page.read_text()
+
+
 # --- ask -----------------------------------------------------------------------------------
+
+
+# --- D58 corrections -----------------------------------------------------------------------------
+
+
+def replace_in(path, old, new):
+    text = path.read_text(encoding="utf-8")
+    assert old in text, text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_corrected_status_is_accepted_and_scan_becomes_clean(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    page = root / "_Grimble.md"
+    replace_in(page, "**Status:** A short summary of these notes.", "**Status:** Retired innkeeper.")
+    edited = page.read_text(encoding="utf-8")
+    assert engine.status(root).scan.stale is True
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert page.read_text(encoding="utf-8") == edited
+    assert engine.status(root).scan.stale is False, "the accepted edit is acknowledged"
+
+
+def test_deleted_mention_is_excluded_from_later_extraction(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    page = root / "_Grimble.md"
+    text = page.read_text(encoding="utf-8")
+    page.write_text(
+        "\n".join(line for line in text.split("\n") if "lantern quest" not in line), encoding="utf-8",
+    )
+    assert engine.sync(root).errors == ()
+    note = root / "campaign" / "session1.md"
+    note.write_text(note.read_text(encoding="utf-8") + "\nSmaug watched.\n", encoding="utf-8")
+    models.extraction_model.requests.clear()
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.updated == ("campaign/session1.md",)
+    (request,) = models.extraction_model.requests
+    assert request["exclude"], "the removal reaches extraction as a source-scoped exclusion (S-3)"
+    page_text = page.read_text(encoding="utf-8")
+    assert "lantern quest" not in page_text, page_text
+    assert "lore.pdf" in page_text, "unrelated mentions stay"
+
+
+def test_companion_edit_and_media_change_in_one_sync(tmp_path):
+    root = make_vault(tmp_path / "vault")
+    engine, models = make(tmp_path)
+    engine.sync(root)
+    companion = root / "campaign" / "map.png.md"
+    replace_in(companion, "keeps a blue lantern.", "keeps a red lantern.")
+    from PIL import Image
+
+    Image.new("RGB", (32, 32), "black").save(root / "campaign" / "map.png")
+    models.vision_model.text = "Grimble sold the blue lantern."
+    report = engine.sync(root)
+    assert report.errors == ()
+    assert report.updated == ("campaign/map.png",)
+    text = companion.read_text(encoding="utf-8")
+    assert "Grimble sold the blue lantern." in text and "red lantern" not in text, (
+        "S-8: a changed source regenerates the transcription"
+    )
+    assert engine.status(root).scan.stale is False
+
+
+def test_untrusted_edit_is_kept_and_reported(tmp_path, monkeypatch):
+    root = make_vault(tmp_path / "vault")
+    engine, _ = make(tmp_path)
+    engine.sync(root)
+    from archivist.scan import Manifest
+
+    manifest = Manifest.load(root)  # simulate a page written before D58 baselines existed
+    entry = manifest.get("_Grimble.md")
+    manifest.record(entry.model_copy(update={"correction": None}))
+    manifest.save()
+    page = root / "_Grimble.md"
+    replace_in(page, "A short summary of these notes.", "Retired.")
+    edited = page.read_text(encoding="utf-8")
+    report = engine.sync(root)
+    assert page.read_text(encoding="utf-8") == edited
+    assert any(e.path == "_Grimble.md" and "baseline" in e.message for e in report.errors), report.errors
 
 
 def synced(tmp_path, models):
@@ -316,6 +764,8 @@ def test_ask_no_claims_retries_then_not_found_with_closest_note(tmp_path):
     answer = engine.ask(root, "Who gave the lantern quest?")
     assert len(models.answer.calls) == 2
     assert models.answer.calls[1]["failed_claims"] == []
+    assert "retry_reason" not in models.answer.calls[0]
+    assert models.answer.calls[1]["retry_reason"] == "previous draft had no claims"
     assert answer.status == "not_found" and answer.claims == ()
     assert answer.closest_note == "campaign/session1.md", answer
 

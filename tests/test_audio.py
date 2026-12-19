@@ -1,8 +1,11 @@
 """Audio conversion and adapter contract tests; no models or GPU required."""
 
+import os
+import subprocess
 import sys
 import wave
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -230,11 +233,12 @@ def test_faster_whisper_local_cuda_and_lazy_segment_error(tmp_path, monkeypatch)
         def __init__(self, path, *, files, **kwargs):
             assert files.pop("tokenizer.json") == b"{}"
             assert files["model.bin"].read() == b"weights"
+            self.model = SimpleNamespace(device="cuda", device_index=[0])
             calls.append((path, kwargs))
 
         def transcribe(self, samples, **kwargs):
             assert samples is pcm
-            assert kwargs == {"task": "transcribe", "language": None}
+            assert kwargs == {"task": "transcribe", "language": None, "vad_filter": False}
 
             def segments():
                 yield SimpleNamespace(start=2.5, text="hola")
@@ -255,7 +259,7 @@ def test_faster_whisper_local_cuda_and_lazy_segment_error(tmp_path, monkeypatch)
     (tmp_path / "model.bin").write_bytes(b"weights")
     model = open_faster_whisper(tmp_path, model_id="fw", compute_type="int8_float16")
     assert calls == [(str(tmp_path), dict(
-        local_files_only=True, device="cuda", compute_type="int8_float16"
+        local_files_only=True, device="cuda", device_index=0, compute_type="int8_float16"
     ))]
     assert model.model_id == "fw"
     assert model.transcribe(pcm) == Transcription(
@@ -266,6 +270,61 @@ def test_faster_whisper_local_cuda_and_lazy_segment_error(tmp_path, monkeypatch)
     with pytest.raises(ConversionError, match="CUDA inference failed") as failure:
         model.transcribe(pcm)
     assert failure.value.__cause__ is cuda_error
+
+
+@pytest.mark.parametrize("telemetry_setting", [None, "0"])
+def test_faster_whisper_disables_telemetry_before_eager_onnx_import(
+    tmp_path, telemetry_setting
+):
+    if sys.platform != "linux" or find_spec("onnxruntime") is None:
+        pytest.skip("requires the Linux ONNX Runtime dependency")
+    home, cache = tmp_path / "home", tmp_path / "cache"
+    home.mkdir()
+    cache.mkdir()
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "model.bin").write_bytes(b"fake weights")
+    # Simulate an eager import in a dependency, with the real ONNX Runtime.
+    # Start a fresh interpreter because its native import side effects run once.
+    (tmp_path / "faster_whisper.py").write_text(
+        "from os import environ\n"
+        "from types import SimpleNamespace\n"
+        "assert environ.get('CUDA_CACHE_DISABLE') == '1'\n"
+        "import onnxruntime\n"
+        "class WhisperModel:\n"
+        "    def __init__(self, path, **kwargs):\n"
+        "        assert kwargs['device'] == 'cuda'\n"
+        "        self.model = SimpleNamespace(device='cuda', device_index=[0])\n"
+        "    def transcribe(self, pcm, *, task, language, vad_filter):\n"
+        "        assert not vad_filter\n"
+        "        return iter(()), SimpleNamespace(language='en')\n"
+    )
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(cache),
+        "CUDA_CACHE_DISABLE": "0",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+    }
+    env.pop("ORT_DISABLE_TELEMETRY", None)
+    if telemetry_setting is not None:
+        env["ORT_DISABLE_TELEMETRY"] = telemetry_setting
+    probe = subprocess.run(
+        [sys.executable, "-B", "-c", """
+import os, sys
+import numpy as np
+from archivist.convert.audio import open_faster_whisper
+assert 'faster_whisper' not in sys.modules
+assert 'onnxruntime' not in sys.modules
+model = open_faster_whisper('.', model_id='local')
+assert model.transcribe(np.zeros(1600, dtype=np.float32)).language == 'en'
+import faster_whisper, onnxruntime
+assert faster_whisper.onnxruntime is onnxruntime
+assert os.environ['ORT_DISABLE_TELEMETRY'] == '1'
+"""],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert list(home.rglob("*")) + list(cache.rglob("*")) == []
 
 
 def test_faster_whisper_cannot_fetch_tokenizer_if_local_file_disappears(
@@ -288,7 +347,7 @@ def test_faster_whisper_cannot_fetch_tokenizer_if_local_file_disappears(
         }
         assert tokenizer.resolve() == tmp_path.resolve() / "tokenizer.json"
         tokenizer.unlink()
-        return SimpleNamespace(is_multilingual=True)
+        return SimpleNamespace(is_multilingual=True, device="cuda", device_index=[0])
 
     def from_buffer(data):
         seen.append(data)
@@ -303,6 +362,106 @@ def test_faster_whisper_cannot_fetch_tokenizer_if_local_file_disappears(
     ))
     assert open_faster_whisper(tmp_path, model_id="local").model_id == "local"
     assert seen == [b"local-tokenizer"]
+
+
+@pytest.mark.parametrize("include_preprocessor", [False, True])
+def test_faster_whisper_exact_pinned_files_device_and_close(
+    tmp_path, monkeypatch, include_preprocessor,
+):
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("requires Linux file-descriptor paths")
+    binding = pytest.importorskip("faster_whisper.transcribe")
+    directory = tmp_path / "nominal"
+    if not include_preprocessor:
+        directory.mkdir()
+        (directory / "tokenizer.json").write_bytes(b"unverified tokenizer")
+        (directory / "preprocessor_config.json").write_text('{"sampling_rate": 8000}')
+        (directory / "vocabulary.json").write_bytes(b"unverified vocabulary")
+    verified = {name: tmp_path / name for name in ("tokenizer.json", "model.bin", "config.json")}
+    verified["tokenizer.json"].write_bytes(b"verified tokenizer")
+    verified["model.bin"].write_bytes(b"verified weights")
+    verified["config.json"].write_bytes(b"verified config")
+    if include_preprocessor:
+        preprocessor = tmp_path / "preprocessor_config.json"
+        preprocessor.write_text('{"sampling_rate": 12000}')
+        verified["preprocessor_config.json"] = preprocessor
+    unloaded, streams, rates = [], [], []
+
+    def native_model(path, *, files, device, device_index, **kwargs):
+        assert (path, device, device_index) == (str(directory), "cuda", 3)
+        assert {name: stream.read() for name, stream in files.items()} == {
+            "model.bin": b"verified weights",
+            "config.json": b"verified config",
+        }
+        streams.extend(files.values())
+        return SimpleNamespace(
+            device="cuda", device_index=[3], unload_model=lambda: unloaded.append(True),
+        )
+
+    def from_buffer(data):
+        assert data == b"verified tokenizer"
+        return object()
+
+    def unexpected(*args):
+        pytest.fail(f"unexpected tokenizer fallback: {args!r}")
+
+    class FeatureExtractor(binding.FeatureExtractor):
+        def __init__(self, sampling_rate=16000):
+            rates.append(sampling_rate)
+            super().__init__(sampling_rate=sampling_rate)
+
+    monkeypatch.setattr(binding.ctranslate2.models, "Whisper", native_model)
+    monkeypatch.setattr(binding.tokenizers, "Tokenizer", SimpleNamespace(
+        from_buffer=from_buffer, from_file=unexpected, from_pretrained=unexpected,
+    ))
+    monkeypatch.setattr(binding, "FeatureExtractor", FeatureExtractor)
+    source = verified["model.bin"]
+    with source.open("rb") as weights:
+        source.unlink()
+        source.write_bytes(b"replaced weights")
+        descriptor = Path(f"/proc/self/fd/{weights.fileno()}")
+        verified["model.bin"] = descriptor
+        model = open_faster_whisper(directory, model_id="pinned", device_index=3, files=verified)
+        assert weights.read() == b"verified weights"
+    assert verified["model.bin"] == descriptor
+    assert rates == [12000 if include_preprocessor else 16000]
+    assert streams and all(stream.closed for stream in streams)
+    assert unloaded == []
+    model.close()
+    model.close()
+    assert unloaded == [True]
+    with pytest.raises(ConversionError, match="closed"):
+        model.transcribe(np.zeros(1600, dtype=np.float32))
+
+
+@pytest.mark.parametrize("opener", [open_faster_whisper, open_pywhispercpp])
+@pytest.mark.parametrize("device_index", [-1, True])
+def test_speech_opener_rejects_invalid_cuda_ordinal(tmp_path, opener, device_index):
+    with pytest.raises(ConversionError, match="device_index"):
+        opener(tmp_path / "unopened", model_id="local", device_index=device_index)
+
+
+@pytest.mark.parametrize("device,indices", [("cpu", [2]), ("cuda", [0]), ("cuda", [2, 3])])
+def test_faster_whisper_unloads_unexpected_placement(tmp_path, monkeypatch, device, indices):
+    fake = ModuleType("faster_whisper")
+    unloaded, streams = [], []
+
+    def load(path, *, files, **kwargs):
+        assert (kwargs["device"], kwargs["device_index"]) == ("cuda", 2)
+        streams.append(files["model.bin"])
+        return SimpleNamespace(model=SimpleNamespace(
+            device=device, device_index=indices, unload_model=lambda: unloaded.append(True),
+        ))
+
+    fake.WhisperModel = load
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "model.bin").write_bytes(b"weights")
+    with pytest.raises(ConversionError, match="Requested CUDA device 2") as failure:
+        open_faster_whisper(tmp_path, model_id="wrong-device", device_index=2)
+    assert f"device={device!r}, device_index={indices!r}" in str(failure.value)
+    assert unloaded == [True]
+    assert len(streams) == 1 and streams[0].closed
 
 
 def test_faster_whisper_cuda_load_error(tmp_path, monkeypatch):
@@ -331,6 +490,8 @@ class FakeCpp(ModuleType):
         self.pcm = pcm
         self.log = None
         self.gpu = True
+        self.requested_device = 0
+        self.initialized_device = 0
         self.gpu_init_failed = False
         self.report_no_gpu = False
         self.status = 0
@@ -338,6 +499,7 @@ class FakeCpp(ModuleType):
         self.freed = []
 
     def whisper_context_default_params(self):
+        assert os.environ.get("CUDA_CACHE_DISABLE") == "1"
         return SimpleNamespace(use_gpu=False)
 
     def whisper_log_set(self, callback):
@@ -346,9 +508,10 @@ class FakeCpp(ModuleType):
     def whisper_init_from_file_with_params(self, path, params):
         assert path == str(self.path)
         assert params.use_gpu is True
+        assert params.gpu_device == self.requested_device
         self.log(2, f"whisper_init_from_file_with_params_no_state: loading model from '{path}'\n")
         if self.gpu:
-            self.log(2, "whisper_backend_init_gpu: using CUDA0 backend\n")
+            self.log(2, f"whisper_backend_init_gpu: using CUDA{self.initialized_device} backend\n")
         if self.report_no_gpu:
             self.log(2, "whisper_backend_init_gpu: no GPU found\n")
         if self.gpu_init_failed:
@@ -360,7 +523,7 @@ class FakeCpp(ModuleType):
         return SimpleNamespace()
 
     def whisper_full(self, ctx, params, pcm, size):
-        assert ctx is self.context
+        assert ctx is self.context and ctx not in self.freed
         assert params.language == ""  # unset language means auto in the native call
         assert params.detect_language is False
         assert params.translate is False
@@ -394,6 +557,7 @@ def test_pywhispercpp_local_auto_language_and_transcription_errors(tmp_path, mon
     path = tmp_path / "ggml.bin"
     pcm = np.zeros(1600, dtype=np.float32)
     fake = FakeCpp(path, pcm)
+    monkeypatch.setenv("CUDA_CACHE_DISABLE", "0")
     monkeypatch.setitem(sys.modules, "_pywhispercpp", fake)
     with pytest.raises(ConversionError, match="existing local model file"):
         open_pywhispercpp(path, model_id="cpp")
@@ -412,6 +576,46 @@ def test_pywhispercpp_local_auto_language_and_transcription_errors(tmp_path, mon
     with pytest.raises(ConversionError, match="whisper_full returned -7") as failure:
         model.transcribe(pcm)
     assert isinstance(failure.value.__cause__, RuntimeError)
+
+
+def test_pywhispercpp_pinned_model_ordinal_and_close(tmp_path, monkeypatch):
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("requires Linux file-descriptor paths")
+    asset = tmp_path / "ggml.bin"
+    asset.write_bytes(b"verified ggml")
+    pcm = np.zeros(1600, dtype=np.float32)
+    with asset.open("rb") as weights:
+        pinned = Path(f"/proc/self/fd/{weights.fileno()}")
+        asset.unlink()
+        fake = FakeCpp(pinned, pcm)
+        fake.requested_device = fake.initialized_device = 2
+        original_init = fake.whisper_init_from_file_with_params
+
+        def init(path, params):
+            assert Path(path).read_bytes() == b"verified ggml"
+            return original_init(path, params)
+
+        fake.whisper_init_from_file_with_params = init
+        monkeypatch.setitem(sys.modules, "_pywhispercpp", fake)
+        model = open_pywhispercpp(pinned, model_id="pinned", device_index=2)
+    assert model.transcribe(pcm).language == "de"
+    assert fake.freed == []
+    model.close()
+    model.close()
+    assert fake.freed == [fake.context]
+    with pytest.raises(ConversionError, match="closed"):
+        model.transcribe(pcm)
+
+
+def test_pywhispercpp_rejects_wrong_cuda_ordinal(tmp_path, monkeypatch):
+    path = tmp_path / "ggml.bin"
+    path.touch()
+    fake = FakeCpp(path, None)
+    fake.requested_device = 2
+    monkeypatch.setitem(sys.modules, "_pywhispercpp", fake)
+    with pytest.raises(ConversionError, match="did not initialize CUDA device 2"):
+        open_pywhispercpp(path, model_id="cpp", device_index=2)
+    assert fake.freed == [fake.context]
 
 
 @pytest.mark.parametrize("gpu_found", [False, True])

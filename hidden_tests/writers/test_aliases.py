@@ -33,9 +33,13 @@ def test_aliases_file_format(v):
     text = v.read("_aliases.md")
     header, rest = split_generated(text)
     check("aliases header marker", "_aliases.md", "aliases", header.get("archivist"))
-    check_true("title '# Aliases'", text, "# Aliases" in rest, "a '# Aliases' line", rest)
-    check("aliases body: comment then sorted rows; rows without aliases skipped (D100)", r,
-          [ALIASES_COMMENT, "- Ada: Countess", "- Grimble: Grim, Old Grim"], aliases_rows(text))
+    check("editable comment immediately follows frontmatter (D100)", text, [ALIASES_COMMENT], rest[:1])
+    check("editable comment precedes '# Aliases' (D100)", text, [ALIASES_COMMENT, "# Aliases"],
+          [line for line in rest if line.strip()][:2])
+    check("aliases omit the regular D58 warning (D100)", text, False,
+          "<!-- App-owned file." in text)
+    check("aliases body: sorted rows; rows without aliases skipped (D100)", r,
+          ["- Ada: Countess", "- Grimble: Grim, Old Grim"], aliases_rows(text))
     e = v.entry("_aliases.md")
     check("manifest entry kind/sources", "_aliases.md", ("aliases", ("",)), e and (e.kind, tuple(e.sources)))
     check("entity page aliases header (D21)", "_Grimble.md", ["Grim", "Old Grim"], header_aliases(v, "_Grimble.md"))
@@ -49,9 +53,9 @@ def test_aliases_file_per_folder_holding_pages(v):
         result("Other/b.md", [ent("Ada", aliases=("Countess",))], [fact("Ada", "Other/b.md", "2026-01-01", "A.")]),
     ]
     v.sync(put=rs)
-    check("Campaign aliases rows", "Campaign/_aliases.md", [ALIASES_COMMENT, "- Grimble: Grim"],
+    check("Campaign aliases rows", "Campaign/_aliases.md", ["- Grimble: Grim"],
           aliases_rows(v.read("Campaign/_aliases.md")))
-    check("Other aliases rows", "Other/_aliases.md", [ALIASES_COMMENT, "- Ada: Countess"],
+    check("Other aliases rows", "Other/_aliases.md", ["- Ada: Countess"],
           aliases_rows(v.read("Other/_aliases.md")))
     check("no _aliases.md in a folder without entity pages", "_aliases.md (root)", False,
           v.exists("_aliases.md") or "_aliases.md" in v.manifest_paths())
@@ -67,6 +71,13 @@ def test_aliases_collision_with_user_file(v):
     check("user _aliases.md untouched", "_aliases.md", user, (v.root / "_aliases.md").read_bytes())
     e = v.entry("__aliases.md")
     check("generated aliases file at __aliases.md (D60)", "__aliases.md", "aliases", e and e.kind)
+    _, alias_lines = split_generated(v.read("__aliases.md"))
+    check("D100 notice follows aliases kind even after a collision", "__aliases.md",
+          [ALIASES_COMMENT], alias_lines[:1])
+    _, entity_lines = split_generated(v.read("_Grimble.md"))
+    check("non-alias output retains the D58 warning", "_Grimble.md",
+          ["<!-- App-owned file. You may correct it; your corrections are kept, but the app may rewrite other parts. -->"],
+          entity_lines[:1])
 
 
 def _edit_aliases(v, path: str, old_row: str, new_row: str) -> bytes:

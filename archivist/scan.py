@@ -13,15 +13,24 @@ import pathlib
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Literal
+from typing import Annotated, Literal
 
 import platformdirs
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from archivist import _core
 from archivist.errors import ArchivistError, ManifestError, StateError
 
 __all__ = [
+    "CorrectionRemoval",
+    "CorrectionReplacement",
+    "CorrectionState",
     "Manifest",
     "ManifestEntry",
     "ManifestKind",
@@ -52,6 +61,62 @@ def _check_relative(path: str, *, allow_root: bool) -> str:
     return path
 
 
+_Sha256 = Annotated[str, StringConstraints(pattern=r"\Asha256:[0-9a-f]{64}\z")]
+
+
+class CorrectionRemoval(BaseModel):
+    """Stable structural suppression, optionally scoped to an extraction source."""
+
+    model_config = _MODEL_CONFIG
+
+    section: str
+    key: str
+    source: str | None = None
+    entity: str | None = None
+    entity_type: str | None = None
+    alias: str | None = None
+    quote: str | None = None
+
+    @field_validator("source")
+    @classmethod
+    def _valid_source(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\\" in value or pathlib.PureWindowsPath(value).drive:
+            raise ValueError(f"not a normalised vault-relative path: {value!r}")
+        return _check_relative(value, allow_root=False)
+
+
+class CorrectionReplacement(BaseModel):
+    """User-authored section text bound to the source fingerprint at acceptance."""
+
+    model_config = _MODEL_CONFIG
+
+    section: str
+    text: str
+    source_fingerprint: _Sha256 | None = None
+
+
+class CorrectionState(BaseModel):
+    """Trusted writer baseline and accepted D58 corrections for an owned file."""
+
+    model_config = _MODEL_CONFIG
+
+    baseline_body: str
+    source_fingerprint: _Sha256 | None = None
+    last_accepted_hash: _Sha256 | None = None
+    user_managed_aliases: bool = False
+    removals: tuple[CorrectionRemoval, ...] = ()
+    replacements: tuple[CorrectionReplacement, ...] = ()
+    identity: str | None = None
+    title: str | None = None
+    header: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    mention_rules: tuple[tuple[str, CorrectionRemoval], ...] = ()
+    alias_rules: tuple[CorrectionRemoval, ...] = ()
+    companion_entities: bool = False
+    alias_rows: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+
+
 class ManifestEntry(BaseModel):
     model_config = _MODEL_CONFIG
 
@@ -59,6 +124,7 @@ class ManifestEntry(BaseModel):
     kind: ManifestKind
     hash: str
     sources: tuple[str, ...] = ()
+    correction: CorrectionState | None = None
 
     @field_validator("path")
     @classmethod
@@ -102,6 +168,14 @@ def _core_errors() -> Iterator[None]:
         raise ManifestError(str(exc)) from None
     except _core.StateFormatError as exc:
         raise StateError(str(exc)) from None
+
+
+def _require_manifest_core() -> None:
+    if getattr(_core, "_manifest_has_corrections", 0) != 2:
+        raise ArchivistError(
+            "The native archivist._core extension is out of date; "
+            "rebuild it from the same checkout as archivist.scan."
+        )
 
 
 def _root(root: str | os.PathLike) -> pathlib.Path:
@@ -150,6 +224,7 @@ def scan(
     """Compare the notes folder with the state record and manifest. Writes nothing."""
     root_path = _root(root)
     state = _state_path(root_path, state_path)
+    _require_manifest_core()
     with _core_errors():
         new, changed, deleted, orphaned, edited, missing, errors, stale = _core.scan(
             str(root_path), str(state), bool(include_hidden)
@@ -209,6 +284,7 @@ def commit_state(
         for path in paths:
             expected[_commit_path(path)] = None
     state = _state_path(root_path, state_path)
+    _require_manifest_core()
     with _core_errors():
         _core.commit_state(
             str(root_path), sorted(expected.items()), str(state), bool(include_hidden)
@@ -229,6 +305,7 @@ class Manifest:
         self._root = _root(root)
         self._entries: dict[str, ManifestEntry] = {}
         self._stats: dict[str, tuple[int, int]] = {}
+        self._retired: dict[str, CorrectionState] = {}
         for entry in entries:
             self.record(entry)
 
@@ -245,13 +322,23 @@ class Manifest:
     def load(cls, root: str | os.PathLike) -> Manifest:
         """Read `<root>/.archivist/manifest.json`; a missing file is empty."""
         root_path = _root(root)
+        _require_manifest_core()
         with _core_errors():
-            rows = _core.load_manifest(str(root_path))
+            rows, retired = _core.load_manifest(str(root_path))
         manifest = cls(root_path)
-        for path, kind, hash_, sources, size, mtime_ns in rows:
+        for path, kind, hash_, sources, size, mtime_ns, correction_json in rows:
             try:
+                correction = (
+                    CorrectionState.model_validate_json(correction_json)
+                    if correction_json is not None
+                    else None
+                )
                 entry = ManifestEntry(
-                    path=path, kind=kind, hash=hash_, sources=tuple(sources)
+                    path=path,
+                    kind=kind,
+                    hash=hash_,
+                    sources=tuple(sources),
+                    correction=correction,
                 )
             except ValidationError as exc:
                 raise ManifestError(
@@ -260,6 +347,15 @@ class Manifest:
             manifest._entries[entry.path] = entry
             if size is not None and mtime_ns is not None:
                 manifest._stats[entry.path] = (size, mtime_ns)
+        for identity, correction_json in retired:
+            try:
+                manifest._retired[identity] = CorrectionState.model_validate_json(
+                    correction_json
+                )
+            except ValidationError as exc:
+                raise ManifestError(
+                    f"invalid retired correction {identity!r} in {root_path}: {exc}"
+                ) from None
         return manifest
 
     def get(self, path: str) -> ManifestEntry | None:
@@ -291,18 +387,48 @@ class Manifest:
         """All entries, sorted by path."""
         return tuple(self._entries[p] for p in sorted(self._entries))
 
+    def retire_correction(self, identity: str, state: CorrectionState) -> None:
+        """Remember a correction by logical identity, without owning a path."""
+        if not isinstance(identity, str):
+            raise TypeError("retired correction identity must be a string")
+        if not identity:
+            raise ValueError("retired correction identity must not be empty")
+        if not isinstance(state, CorrectionState):
+            raise TypeError(f"expected CorrectionState, got {type(state).__name__}")
+        self._retired[identity] = state
+
+    def retired_corrections(self) -> tuple[tuple[str, CorrectionState], ...]:
+        """Return retired corrections in logical identity order."""
+        return tuple(sorted(self._retired.items()))
+
+    def forget_retired_correction(self, identity: str) -> None:
+        """Forget the retired correction for an identity; no error if absent."""
+        self._retired.pop(identity, None)
+
     def save(self) -> None:
         """Atomically write the manifest; creates `<root>/.archivist/` if needed.
 
         Raises ManifestError, writing nothing, if `.archivist` exists but is
         not a real folder (e.g. a symlink, P-45).
         """
+        _require_manifest_core()
         rows = []
         for e in self.entries():
             size, mtime_ns = self._stats.get(e.path, (None, None))
-            rows.append((e.path, e.kind, e.hash, list(e.sources), size, mtime_ns))
+            correction_json = (
+                e.correction.model_dump_json(exclude_defaults=True)
+                if e.correction is not None
+                else None
+            )
+            rows.append(
+                (e.path, e.kind, e.hash, list(e.sources), size, mtime_ns, correction_json)
+            )
+        retired = [
+            (identity, state.model_dump_json(exclude_defaults=True))
+            for identity, state in self.retired_corrections()
+        ]
         with _core_errors():
-            _core.save_manifest(str(_root(self._root)), rows)
+            _core.save_manifest(str(_root(self._root)), rows, retired)
 
     def __len__(self) -> int:
         return len(self._entries)

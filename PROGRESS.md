@@ -6,38 +6,38 @@ Updated by the lead agent after each module passes.
 | --- | --- | --- | --- | --- |
 | Project skeleton | passed; reviewed; committed | Claude subagent | 2 | 3/3 tests pass. Python pinned to 3.12 (D64), repo-local interpreter in .python/ (uv), PyO3 0.30.1 abi3-py312, LICENSE, single version source. Open: wheel includes `__pycache__`. |
 | Scan and manifest | passed 273/273; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/scan.md |
-| Model catalog and probe | CAT-1..3 done (hidden 113/113); CAT-4/5 runtime + downloads written, 105 unit tests pass; hidden tests + review pending | Codex, Claude | 2 | No real weights loaded yet |
+| Model catalog and probe | CAT-1–3 hidden 113/113, CAT-4/5 hidden 64/64; reviewed and hardened | Codex, Claude, subagents | 4 | Real CUDA JSON generation confirmed on Qwen3.5-0.8B; release proof incomplete, transient transfer resumability pending |
 | PDF text converter | passed 78/78; reviewed; committed | Claude subagent | 1 | Decisions D78–D80 confirmed |
 | Generated-file helper (shared, P-7) | passed 496/496; reviewed; review fixes applied; committed | Claude subagent | 1 | Contract docs/contracts/generated.md; D58, D60 |
-| Audio converter | hidden 18/18; review fixes done; benchmark harness ready | Codex, Claude | 2 | D63 benchmark not yet run on GPU |
+| Audio converter | hidden 18/18; scoped CUDA loaders, deterministic close, telemetry/cache guard | Codex, Claude, subagents | 3 | Both native backends initialize on CUDA; real speech model comparison pending bounded download retries |
 | Image and scan converter | 32/32 hidden tests pass, reviewed and committed | Codex | 2 | D46 converter slice done; D67 vision runtime benchmark pending |
 | Shared types | 251/251 hidden tests pass; reviewed | Claude, Codex | 1 | Contract docs/contracts/types.md |
 | Entity extraction | hidden 65/65 (fake model); reviewed; fixes applied (P-128..P-130) | Codex, Claude | 2 | Real recall (D93) unmeasured |
 | Summarizer | hidden 38/38 (fake model); reviewed; fix applied (P-131) | Codex, Claude | 2 | |
-| Writers | phase 1 hidden 59/59; reviewed — fix round queued (see Queued fixes) | Claude | 2 | Phase 2 = D58 corrections |
-| Index | hidden 70/70; reviewed — fix round queued (see Queued fixes) | Claude | 2 | onnxruntime kept out of txtai import |
+| Writers | phase 1 reviewed and fixed; phase 2 (D58 reconciliation) implemented, unit-tested and wired into Engine; hidden 59/59 (generated helper 496/496) | Claude, subagents | 5 | Phase 2 not yet independently reviewed; no hidden tests for phase 2 |
+| Index | hidden 70/70; review fixes applied; 133 Index/Search unit tests | Claude, subagents | 4 | Durable generation/CAS rebuild; actual txtai 9.15.0 pinned; model-backed retrieval benchmark pending |
 | Search | done: hidden 86/86; reviewed; fixes applied (P-132..P-135); pushed | Claude | 2 | Fake index/ranker; real reranker not yet benchmarked |
 | Answer | hidden 58/58; reviewed; fixes applied | Codex | 2 | Fake model only |
 | Verify | hidden 365/365; reviewed; fixes applied | Claude, Codex | 3 | |
-| CLI and engine | written (fake components), 35 unit tests pass; hidden tests + review pending | Claude | 1 | Real model wiring (runtime handles → role adapters) not yet specified; scan DPI awaits benchmark |
-| Integration tests | not started | | | after search, answer, verify |
-| Evaluation set | not started | | | book candidates in docs/research/models.md |
+| CLI and engine | hidden 35/35; reviewed; sync, retry, and atomic index safety fixes; D58 corrections wired | Claude, subagents | 4 | Real model assembly/explicit setup pending; scan DPI awaits benchmark |
+| Integration tests | 3/3 with the opt-in verified LibriVox inputs | subagents | 2 | Real Engine/CLI/txtai/PDF/PyAV, injected models. Media builder preserves reference chapter bytes. |
+| Evaluation set | verified 25 chapters, 80 questions and 192 entity labels; real scoring pending | subagents | 2 | D85 texts, label checks, and media provenance in `tests/fixtures/evaluation/README.md` |
 
 Deferred (D66): a smaller model set for machines without a GPU. Not built now.
 
 ## Environment
 
-- Open: faster-whisper imports onnxruntime, which writes a telemetry device ID and DB under `~/.cache/Microsoft/DeveloperTools/.onnxruntime` on import. Fix in the audio follow-up (Index already avoids it).
+- Index and speech startup set `ORT_DISABLE_TELEMETRY=1` before dependency imports. The speech loaders and repo benchmark commands also disable the CUDA driver's disk cache rather than writing into the home directory.
 
 - GPU: lead, Claude worker and Codex worker all ran `nvidia-smi` and saw the RTX 4070 Laptop (8188 MiB, driver 620.85.02); `ls -l /dev/nvidia*` showed GPU device nodes in all three sandboxes.
-- The official llama-cpp-python 0.3.19 cu124 wheel fails to import here: `libcudart.so.12` and `libcublas.so.12` are absent; the system supplies CUDA 13. CTranslate2 detects CUDA, but model inference and actual memory fit are not yet measured. The installed pywhispercpp wheel is CPU-only; the benchmark still needs a CUDA build against an existing system toolkit.
+- The system supplies CUDA 13; the official llama-cpp-python 0.3.19 cu124 wheel uses the CUDA 12 runtime and cuBLAS from the owner-approved NVIDIA pip packages (S-36). Real constrained JSON generation passed; [preliminary GGUF runs](docs/research/bench-gguf-results.md) have not qualified a release model set. Both speech backends initialize CUDA; pywhispercpp’s private CUDA wheel was built in repo scratch (`tests/tmp/audio-cuda.UZcUgo/wheel-final/`), not installed over the default venv wheel. Verified artifact acquisition is budgeted and logged; timeouts have delayed the full D63 comparison.
 - The home directory is read-only to agents: Cargo, uv, interpreter and scratch paths stay inside the repository (`target/cargo-home`, `.uv-cache`, `.python`, `tests/tmp`).
 
 ## Queued fixes
 
-- **Writers (review 2026-12-09):** (1) NFD folder names make companions land in a new NFC sibling folder (writers.py:500-501 → generated.py:445/460) — must write next to the on-disk original (D8). (2) Wikilink targets containing `#`, `^`, `|`, `[`, `]` don't resolve (writers.py:285-306, 1013, 1087); folders with non-portable names (e.g. `Q?`) get no generated files while the root summary links to them — owner-level: D60 says never skip (sweep S-35 default: encode/sanitize the generated file name and link to the actual name). (3) Plan→write race can let one entity take another's hidden page name (writers.py:1230-1256). Smaller: exact name must beat NFC/NFD lookalike (602); display name = earliest-mention spelling (719-723, 779); `_aliases.md` must use the D100 comment instead of the warning, before the title (1059-1060; needs a generated-helper option); Phase-1 API doc lists missing fields (95, 97, 184); root name from resolve() (569). Tests missing for lookalikes, symlinks, plan/write races.
+- **Writers:** NFC/NFD physical placement, exact destination names/anchors, literal Markdown fallback, D100 comment, publication races, and failed rename/merge reconciliation are fixed in phase 1. D58 corrections are integrated (phase 2, pending review). Remaining: safe end-to-end commit of existing POSIX source names containing literal backslash or a Windows-drive-like prefix.
 
-- **Index (review 2026-12-09):** (1) `_scratch` changes process-wide SQLite `temp_store_directory` and `tempfile.tempdir` (index.py:398-409) — unsafe with concurrent threads (D26 engine); use per-connection temp settings / explicit dirs instead. (2) Hiding `onnxruntime` in sys.modules during the first txtai import (444-452) can make a concurrent onnxruntime import fail — import txtai once under a global import lock at engine start. (3) Failed updates leak `tmp*.npy` spool files in `<data_dir>/tmp` (692-699) — clean it. (4) No single-writer lock on `data_dir` (678, 692-699, 751) — add a lock file; stale writers must not publish over newer state. (5) Store and check `input_limit`/`prefix_headroom` with the profile ID (544, 725); fsync published files, not just the folder (750).
+- **Index:** per-connection/private scratch, no import masking, failed-stage cleanup, stable single-writer lock, durable atomic publication, profile limits, and safe persisted txtai state validation are fixed. Release assembly still needs to call the one-time bootstrap with its app-data cache directory.
 
 ## Provisional decisions (lead; owner reviews in batches)
 
@@ -151,6 +151,7 @@ Also in effect: nvidia-ml-py and psutil (D74), PyAV (D81), PyYAML (D94), Pillow 
 ## Answer log
 - 2026-12-08 14:54: owner accepted all defaults for Q-CAT-1–6, Q-AUD-1–5, Q-PDF-1–3, Q-IMG-1–2, Q-ENT-1–6, Q-WRT-0–9 → recorded as D72–D103. Unblocked catalog/probe, audio, image, extraction, Summarizer and writers.
 - 2026-12-08 19:05: owner resumed the autonomous goal and switched all new subagent roles to Codex; the missing Codex-side GPU check passed.
+- Owner resolved S-36: keep the NVIDIA CUDA 12 pip runtime and cuBLAS dependencies for the official cu124 wheel; continue the build. This supersedes S-32's environment workaround.
 
 ## Owner sweep (autonomous mode — defaults are in effect now; answer any time)
 
