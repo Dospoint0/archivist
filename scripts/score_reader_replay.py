@@ -1,6 +1,6 @@
 """Paired evidence scores and separate export for semantic review of complex answers.
 
-Index: decode, evaluate, citations, results, summarize, main.
+Index: decode, evaluate, citations, checked_gate, results, summarize, main.
 """
 import hashlib
 import json
@@ -49,6 +49,20 @@ def citations(response, rows, refs):
     return evaluate(ids, rows, refs)
 
 
+def checked_gate(directory):
+    """In frozen reviewer traces. Out unique scaled decisions, excluding original questions."""
+    gate = {}
+    with (directory / "final-traces.jsonl").open() as stream:
+        for row in map(json.loads, stream):
+            if row["method"] != "qwen_all_check" or row["split"] == "original":
+                continue
+            key = row["trial"], row["key"], row["question"]
+            if key in gate:
+                raise ValueError(f"duplicate reviewer decision {key}")
+            gate[key] = row["number"], row["invalid"]
+    return gate
+
+
 def results(args):
     """In frozen requests and completed cache. Pair each line with gold only after generation."""
     original = args.stage == "original"
@@ -62,6 +76,7 @@ def results(args):
     with closing(sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         for digest, response, seconds in db.execute("SELECT digest,response,seconds FROM outputs"):
             cache[digest] = json.loads(response), seconds
+    gate = checked_gate(args.directory) if args.stage == "answer" and args.reader == "tiny" else {}
     indices = Counter()
     for item, text in requests(args):
         key = item["key"]
@@ -79,6 +94,12 @@ def results(args):
                      retrieved=hits(refs, rows) == len(refs), seconds=elapsed, raw=raw["text"],
                      cpu_seconds=item["seconds"] if item.get("device", "cpu") == "cpu" else None)
         if args.stage == "answer":
+            if args.reader == "tiny":
+                number, invalid = gate[item["trial"], key, item["question"]]
+                if not 0 <= number <= len(rows):
+                    raise ValueError("out-of-range reviewer decision")
+                entry.update(reader_passed=passed, passed=bool(number) and not invalid,
+                             gate="qwen_all_check", gate_id=number, gate_invalid=invalid)
             entry.update(target=case["target"], refs=case["answers"], rows=rows,
                          supplemented=item.get("supplemented", False), finish=raw["finish_reason"],
                          citations=citations(raw, rows, refs))

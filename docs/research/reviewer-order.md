@@ -1,5 +1,7 @@
 # Evidence reviewer order, 2026-12-19
 
+The [CLI default and next benchmark](no-switch.md) use `qwen_all_check`.
+
 ## Findings
 
 The [paired reader comparison](reader-comparison.md) exposed three distinct problems. TinyRoBERTa blocked good evidence, DeBERTa proposed answers to missing questions, and Qwen's wider review sometimes returned extraneous passages. Here the system returns at most one original indexed passage for each question line. We tested proposals, vetoes and replacements using those same recorded inputs. No explanations or complex answers were generated.
