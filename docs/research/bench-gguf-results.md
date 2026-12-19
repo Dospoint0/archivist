@@ -102,3 +102,49 @@ done
 ```
 
 Raw outputs for this comparison are local under tests/tmp/placement2. The short-answer SQLite files contain one row per question line. The placement JSONL files contain one row per case, including attempts, ranked passages and stage timings.
+
+## Indexed excerpt selection, 2026-12-19
+
+Replay the CPU placement run's eight indexed passages for each personal-note case, with the original combined search shared by both lines of a pair. Validate every passage against its source offsets. Select one passage per line or decline. Return the entire indexed passage as stored, including headings, punctuation and surrounding text. No generated claims, quote matching, rewriting or retries. In this small vault an indexed passage can be the whole note.
+
+A correct selection contains the full annotated span in the right file for that line. Both lines must pass for a pair. A negative needs an explicit decline. Invalid outputs fail either kind of question. These scores measure whether the reader receives the evidence. A passage may include conflicting details or distractors. The earlier short-answer exact matches and verified quotation scores measure different tasks.
+
+Each pass uses 84 lines across 72 cases. MiniLM scores all eight passages together on four CPU threads. Its margin is the best span's start and end logit sum minus the no-answer sum. Qwen3.5 4B Q4_K_M uses the standalone greedy settings under the 4 GB guard. It sees numbered passages and returns an ID or 0. The two identical-order passes precede a seeded shuffle of each case's passages. Each pass runs both Qwen prompts anew on every line. Gates reuse the plain calls they would retain, so their call counts and timings are offline estimates.
+
+| Method | Decision per line |
+|---|---|
+| MiniLM | Return the winning passage if margin > 0, else decline |
+| Qwen | Let Qwen select from all eight passages |
+| Hard gate | Decline at margin ≤ 0, otherwise use plain Qwen |
+| Confidence gate | Decline at margin ≤ −2, otherwise use plain Qwen. This exploratory threshold is uncalibrated |
+| Adjudication | Show Qwen MiniLM's proposed ID and extracted phrase or its no-answer signal. Allow any ID or 0 |
+
+### Reproduce the excerpt comparison
+
+Use the completed CPU placement directory and [pinned MiniLM reader](retrieval-benchmark.md#cpu-reader-control). Choose fresh output paths. The SQLite checkpoints retain paired prompts via their inputs and hashes, raw responses, elapsed times and sampled peaks. Each JSONL export has a record per method and case. Each selected line's `excerpt.text` holds the unmodified indexed text, alongside provenance. A null excerpt with number 0 means decline. A null number means invalid.
+
+```sh
+.venv/bin/python -m scripts.benchmark_excerpts tests/tmp/placement2 tests/tmp/excerpts2.sqlite3
+.venv/bin/python -m scripts.score_excerpts tests/tmp/placement2 tests/tmp/excerpts2.sqlite3 tests/tmp/excerpts-all-strict.jsonl
+.venv/bin/python -m scripts.score_excerpts tests/tmp/placement2 tests/tmp/excerpts2.sqlite3 tests/tmp/excerpts-all-brackets.jsonl --brackets
+```
+
+### Excerpt results
+
+The first two passes gave identical aggregate quality. The last two combinations below are exploratory follow-ups using the same recorded calls. They apply the indicated gate before adjudication. Each quality cell gives complete cases out of 48 answerable and correct declines out of 24 unanswerable. The ranked times average the first two passes per case, excluding retrieval, model loading and export. Calls are per 84 lines.
+
+Strict parsing requires a bare digit from 0 to 8. Qwen frequently copied the brackets shown around passage numbers. The separate post hoc diagnostic accepts a single bracketed positive ID such as `[1]` too. Only bare 0 counts as a model decline under either parser. The diagnostic still rejects out-of-range IDs, extra words and truncated outputs.
+
+| Method | Strict ranked | Strict shuffled | Brackets allowed ranked | Brackets allowed shuffled | Calls | Ranked ms |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniLM | 43 / 7 | 43 / 7 | 43 / 7 | 43 / 7 | 0 | 114 |
+| Qwen | 6 / 16 | 6 / 14 | 44 / 16 | 45 / 14 | 84 | 270 |
+| Hard gate | 6 / 17 | 6 / 15 | 44 / 17 | 45 / 15 | 75 | 358 |
+| Confidence gate | 6 / 16 | 6 / 14 | 44 / 16 | 45 / 14 | 78 | 367 |
+| Adjudication | 14 / 19 | 20 / 17 | 46 / 19 | 45 / 17 | 84 | 371 |
+| Hard gate + adjudication | 14 / 21 | 20 / 20 | 46 / 21 | 45 / 20 | 75 | 345 |
+| Confidence gate + adjudication | 14 / 20 | 20 / 19 | 46 / 20 | 45 / 19 | 78 | 354 |
+
+With brackets allowed, plain Qwen and its gated variants still had three invalid lines per ranked pass and two shuffled. All adjudication outputs resolved. Hard gate plus adjudication returned all 58 available facts in ranked order (35 singles and 11 complete pairs), correctly declined 21 negatives and returned unrelated passages on three. It missed one additional fact after shuffling and returned unrelated passages on four negatives. The two ranked incomplete cases, notes-013 and notes-022, each lacked a required fact in retrieval.
+
+The hard gate skipped nine calls, saving time relative to full adjudication. Reading all eight passages cost about 8.2 seconds per ranked pass, more than the saved Qwen time. Qwen alone was faster than every hybrid. The earlier one-note timing cannot be transferred to this workload. The 504 monitored generations peaked at 3,690,070,016 sampled bytes. These are paired offline comparisons on a small synthetic set. Confirm the parser, threshold and routing on fresh cases before drawing deployment conclusions.
