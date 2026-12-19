@@ -63,6 +63,7 @@ class Components:
     scan_dpi: int                                      # render DPI for scanned PDF pages (D67 benchmark)
     index_marker: Callable[[Path], str | None] | None = None
     rebuild_index: IndexRebuilder | None = None         # complete atomic snapshot, expected_marker kwarg
+    index_cache_dir: Path | None = None                 # with the default txtai index: initialize_index_runtime(dir) before first index use
 
 @dataclass(frozen=True)
 class AskModels:                                       # the resident ask group (D70, D76)

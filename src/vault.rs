@@ -542,13 +542,8 @@ impl CorrectionState {
             .chain(state.mention_rules.iter().map(|(_, rule)| rule));
         for removal in removals {
             if let Some(source) = &removal.source {
-                let windows_drive =
-                    matches!(source.as_bytes(), [a, b':', ..] if a.is_ascii_alphabetic());
-                if source.is_empty()
-                    || source.contains('\\')
-                    || windows_drive
-                    || split_relative(source).is_none()
-                {
+                // Same rule as entry sources: literal `\` and `C:` names are valid on POSIX.
+                if source.is_empty() || split_relative(source).is_none() {
                     return Err(
                         "correction removal source must be a vault-relative file path".into(),
                     );

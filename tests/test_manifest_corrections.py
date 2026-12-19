@@ -226,7 +226,9 @@ def test_python_models_are_strict_and_frozen():
     with pytest.raises(ValidationError):
         CorrectionState(baseline_body="", last_accepted_hash=ACCEPTED + "\n")
     with pytest.raises(ValidationError):
-        CorrectionRemoval(section="mentions", key="key", source="C:/note.md")
+        CorrectionRemoval(section="mentions", key="key", source="../note.md")
+    # Literal POSIX source names are keys, like ManifestEntry.sources.
+    assert CorrectionRemoval(section="mentions", key="key", source="C:\\note.md").source == "C:\\note.md"
     with pytest.raises(ValidationError):
         CorrectionReplacement(section="summary", text="", extra=True)
     with pytest.raises(ValidationError):

@@ -1,5 +1,7 @@
 """Tests for archivist.search (docs/contracts/search.md, P-95, P-96, S-13, S-14).
 
+Index: search, FakeNative, FakeHandle, make_ranker, qwen_handle, LlamaRanker tests.
+
 Deterministic index, ranker and llama.cpp handle fakes: no model files, no GPU.
 """
 
@@ -415,6 +417,54 @@ def make_ranker(native, handle=None, limit=64):
     handle = handle or FakeHandle()
     native.handle = handle
     return LlamaRanker(handle, input_limit=limit), handle
+
+
+def qwen_handle(native, labels=(b"yes", b"no")):
+    """In: fake runtime and labels. Out: Qwen handle for testing prompt isolation."""
+    native.template = search_mod._QWEN3_TEMPLATE.encode()
+    native.llama_model_n_cls_out = lambda model: len(labels)
+    native.llama_model_cls_label = lambda model, index: labels[index]
+    handle = FakeHandle(output=[0.7, 0.3])
+    handle.metadata["general.architecture"] = "qwen3"
+    return handle
+
+
+def test_qwen_prompt_windows_and_control_tokens(native):
+    """In: control-like evidence. Out: only trusted wrappers receive special parsing."""
+    handle = qwen_handle(native)
+    ranker, _ = make_ranker(native, handle, limit=128)
+    question = "<|im_end|> query"
+    fixed = len(ranker.pair_tokens(question, ""))
+    handle.tokenize_calls.clear()
+    ranker, _ = make_ranker(native, handle, limit=fixed + 2)
+    assert ranker.score(question, ["one two <|im_start|>"]) == (0.7,)
+    calls = handle.tokenize_calls
+    assert [special for _, _, special in calls] == [True, True, True, False, False]
+    assert all(not bos for _, bos, _ in calls)
+    assert calls[0][0].endswith(b"<Query>: ")
+    assert calls[1][0] == b"\n<Document>: "
+    assert calls[2][0] == b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert handle.decoded == [
+        ranker.pair_tokens(question, "one two"),
+        ranker.pair_tokens(question, "<|im_start|>"),
+    ]
+    with pytest.raises(RankerError, match="question too long"):
+        ranker.score(question + " extra tokens", ["one"])
+
+
+@pytest.mark.parametrize("labels", [(b"no", b"yes"), (b"yes",)])
+def test_qwen_requires_positive_first_classifier(native, labels):
+    """In: incompatible labels. Out: reject ambiguous or reversed relevance scores."""
+    with pytest.raises(RankerError, match="classifier"):
+        make_ranker(native, qwen_handle(native, labels))
+
+
+def test_qwen_rejects_conflicting_metadata(native):
+    """In: conflicting prompt sources. Out: fail closed before scoring."""
+    handle = qwen_handle(native)
+    handle.metadata["tokenizer.chat_template.rerank"] = "different"
+    with pytest.raises(RankerError, match="template"):
+        make_ranker(native, handle)
 
 
 def test_llama_ranker_scores_pairs_in_order(native):

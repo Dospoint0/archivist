@@ -1,5 +1,7 @@
 """Hybrid search, one-hop graph expansion and reranking (docs/contracts/search.md).
 
+Index: SearchResult, search, _native, LlamaRanker (pair_tokens, score).
+
 SPEC D17, D19, D34, D38, D40, D48; sweep S-13, S-14; provisional P-95, P-96,
 P-132 to P-135.
 
@@ -169,6 +171,14 @@ def search(
 
 _TOKEN_NULL = -1  # llama_cpp.LLAMA_TOKEN_NULL
 _RERANK_TEMPLATE = "tokenizer.chat_template.rerank"
+# Exact GGUF format. Never interpret arbitrary metadata as a prompt program.
+_QWEN3_TEMPLATE = (
+    "<|im_start|>system\nJudge whether the Document meets the requirements based "
+    'on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".'
+    "<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve "
+    "relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}"
+    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+)
 
 
 def _native() -> Any:
@@ -188,16 +198,17 @@ class LlamaRanker:
     ``embedding=True`` and ``pooling_type=LLAMA_POOLING_TYPE_RANK``; this class never
     loads a model. `input_limit` is the selected profile's exact reranker token
     limit, counting query, document and the special tokens that wrap them. Each pair
-    is formatted like llama.cpp's server rerank (BOS query EOS SEP doc EOS, per the
-    vocabulary's add flags), decoded alone and read back as the first classifier
-    output. Inputs are never truncated (P-133): a passage that does not fit with the
-    question is scored in consecutive, non-overlapping token windows that each fit,
+    uses the recognized Qwen3 prompt or the vocabulary's BOS query EOS SEP doc
+    EOS format, and is decoded alone for the first classifier output.
+    Inputs are never truncated (P-133): a passage that does not fit with the question
+    is scored in consecutive, non-overlapping token windows that each fit,
     and its score is the maximum window score. A question that leaves no room for
     passage tokens, a handle without rank pooling (P-134), a tokenizer or runtime
     failure (P-135) or a non-finite score raises :class:`RankerError`.
     """
 
     def __init__(self, handle: Any, *, input_limit: int) -> None:
+        """In: resident handle and budget. Out: validated scorer or RankerError for incompatible models."""
         if isinstance(input_limit, bool) or not isinstance(input_limit, int):
             raise TypeError("input_limit must be an int")
         if input_limit < 1:
@@ -213,10 +224,6 @@ class LlamaRanker:
             raise RankerError(
                 f"reranker handle must use rank pooling (LLAMA_POOLING_TYPE_RANK), got {pooling}"
             )
-        model = handle._model.model
-        metadata = getattr(handle, "metadata", None) or {}
-        if _RERANK_TEMPLATE in metadata or lib.llama_model_chat_template(model, b"rerank"):
-            raise RankerError("reranker models with a rerank prompt template are not supported")
         capacity = min(lib.llama_n_ctx(ctx), lib.llama_n_batch(ctx), lib.llama_n_ubatch(ctx))
         if input_limit > capacity:
             raise RankerError(
@@ -224,28 +231,49 @@ class LlamaRanker:
                 "(n_ctx, n_batch and n_ubatch must all cover one pair)"
             )
 
-        vocab = handle._model.vocab
-        eos = lib.llama_vocab_eos(vocab)
-        if eos == _TOKEN_NULL:
-            eos = lib.llama_vocab_sep(vocab)
         self._lib = lib
         self._handle = handle
         self._limit = input_limit
-        self._bos = lib.llama_vocab_bos(vocab) if lib.llama_vocab_get_add_bos(vocab) else None
-        self._eos = eos if lib.llama_vocab_get_add_eos(vocab) else None
-        self._sep = lib.llama_vocab_sep(vocab) if lib.llama_vocab_get_add_sep(vocab) else None
-        if _TOKEN_NULL in (self._bos, self._eos, self._sep):
-            raise RankerError("reranker vocabulary requests a special token it does not define")
+        model = handle._model.model
+        metadata = getattr(handle, "metadata", None) or {}
+        template = lib.llama_model_chat_template(model, b"rerank")
+        if _RERANK_TEMPLATE in metadata or template:
+            if (
+                metadata.get("general.architecture") != "qwen3"
+                or metadata.get(_RERANK_TEMPLATE, _QWEN3_TEMPLATE) != _QWEN3_TEMPLATE
+                or template != _QWEN3_TEMPLATE.encode()
+                or lib.llama_model_n_cls_out(model) != 2
+                or lib.llama_model_cls_label(model, 0) != b"yes"
+                or lib.llama_model_cls_label(model, 1) != b"no"
+            ):
+                raise RankerError("unsupported reranker template or classifier labels")
+            prefix, rest = _QWEN3_TEMPLATE.split("{query}")
+            middle, suffix = rest.split("{document}")
+            self._prefix = self._tokens(prefix, special=True)
+            self._middle = self._tokens(middle, special=True)
+            self._suffix = self._tokens(suffix, special=True)
+        else:
+            vocab = handle._model.vocab
+            eos = lib.llama_vocab_eos(vocab)
+            if eos == _TOKEN_NULL:
+                eos = lib.llama_vocab_sep(vocab)
+            self._prefix = [lib.llama_vocab_bos(vocab)] if lib.llama_vocab_get_add_bos(vocab) else []
+            self._suffix = [eos] if lib.llama_vocab_get_add_eos(vocab) else []
+            self._middle = self._suffix.copy()
+            if lib.llama_vocab_get_add_sep(vocab):
+                self._middle.append(lib.llama_vocab_sep(vocab))
+            if _TOKEN_NULL in self._prefix + self._middle:
+                raise RankerError("reranker vocabulary requests a special token it does not define")
 
     @property
     def input_limit(self) -> int:
         return self._limit
 
-    def _tokens(self, text: str) -> list[int]:
-        # special=False: passage text can never inject control tokens.
+    def _tokens(self, text: str, *, special: bool = False) -> list[int]:
+        """In: text. Out: IDs or RankerError. Only fixed prompt literals may emit controls."""
         try:
             return list(
-                self._handle.tokenize(text.encode("utf-8"), add_bos=False, special=False)
+                self._handle.tokenize(text.encode("utf-8"), add_bos=False, special=special)
             )
         except (RuntimeError, UnicodeError) as exc:  # P-135
             raise RankerError(f"reranker tokenization failed: {exc}") from exc
@@ -255,18 +283,8 @@ class LlamaRanker:
         return self._pair(self._tokens(question), self._tokens(text))
 
     def _pair(self, query: list[int], doc: list[int]) -> list[int]:
-        tokens: list[int] = []
-        if self._bos is not None:
-            tokens.append(self._bos)
-        tokens.extend(query)
-        if self._eos is not None:
-            tokens.append(self._eos)
-        if self._sep is not None:
-            tokens.append(self._sep)
-        tokens.extend(doc)
-        if self._eos is not None:
-            tokens.append(self._eos)
-        return tokens
+        """In: query and document IDs. Out: complete pair for identical budgeting and scoring."""
+        return [*self._prefix, *query, *self._middle, *doc, *self._suffix]
 
     def _rank(self, tokens: list[int]) -> float:
         handle = self._handle

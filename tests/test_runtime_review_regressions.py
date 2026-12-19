@@ -653,6 +653,12 @@ def test_load_uses_checked_bytes_and_cuda_identity_not_nvml_ordinal(store, fake_
         "context: CUDA0 compute buffer size = 1.00 MiB\n"
     )
     backend.load(PROFILES["llm-p"], files, gpu_uuid).close()
+    encoder_log = fake_gpu.load_log.replace("context: CUDA0 KV buffer size = 1.00 MiB\n", "")
+    fake_gpu.load_log = encoder_log
+    with pytest.raises(ModelRuntimeError, match="no CUDA0 KV/state buffer placement"):
+        backend.load(PROFILES["llm-p"], files, gpu_uuid)
+    fake_gpu.load_log = encoder_log + "llama_context: causal_attn   = 0\n"
+    backend.load(PROFILES["llm-p"], files, gpu_uuid).close()  # encoders have no KV cache
     fake_gpu.load_log += "loader: CPU_Mapped model buffer size = 1.00 MiB\n"
     with pytest.raises(ModelRuntimeError, match="CPU_Mapped"):
         backend.load(PROFILES["llm-p"], files, gpu_uuid)

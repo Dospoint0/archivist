@@ -1020,3 +1020,19 @@ def test_correction_changed_after_reading_is_not_published(tmp_path):
     report = writers.write(v.root, manifest, plan, now=NOW, corrections=corrections)
     check("racing edit untouched", raced, v.read("_Ann.md"))
     check("reported", ("_Ann.md",), tuple(p.path for p in report.errors))
+
+
+def test_unresolved_aliases_edit_still_keeps_removed_alias_out(tmp_path):
+    v = Vault(tmp_path, {"n.md": "x"})
+    rs = [result("n.md", [ent("Ann", "Annie"), ent("Bob")], [fact("Ann", "n.md", "A."), fact("Bob", "n.md", "B.")])]
+    v.sync(rs)
+    check("aliases", "- Ann: Annie\n", v.body("_aliases.md"))
+    edit(v, "_aliases.md", "- Ann: Annie", "- Ann:\nI removed Annie, she is someone else.")
+    edited = v.read("_aliases.md")
+    c = CorrectingVault.__new__(CorrectingVault)
+    c.__dict__.update(v.__dict__)
+    report = c.sync(rs)
+    check("aliases file untouched", edited, v.read("_aliases.md"))
+    assert "_aliases.md" in {p.path for p in c.corrections.issues}, c.corrections.issues
+    check("removed alias stays off the page", None, v.header("_Ann.md").get("aliases"))
+    assert "_aliases.md" in report.kept_edited, report

@@ -8,10 +8,11 @@ provides the typed objects (D47, D51) and the default state path (D53).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
@@ -82,8 +83,8 @@ class CorrectionRemoval(BaseModel):
     def _valid_source(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if "\\" in value or pathlib.PureWindowsPath(value).drive:
-            raise ValueError(f"not a normalised vault-relative path: {value!r}")
+        # A source key, never opened: same rules as ManifestEntry.sources, so a POSIX
+        # source literally named `a\\b.md` or `C:x.md` can still carry a correction.
         return _check_relative(value, allow_root=False)
 
 
@@ -241,22 +242,54 @@ def scan(
     )
 
 
-def _commit_path(path: str) -> str:
-    """NFC form of a path given to commit_state; malformed ones raise (P-28)."""
+def _commit_path(path: str, literal: Callable[[str], bool]) -> str:
+    """NFC form of a path given to commit_state; malformed ones raise (P-28).
+
+    In: the requested path and a check for literal POSIX source names.
+    Out: the NFC path. Errors: ArchivistError for a malformed path.
+    Why: `a\\b.md` or `C:x.md` usually means a Windows-style mistake, but on POSIX it
+    can be the real name of a source; accept it only when `literal` confirms that.
+    """
     if not isinstance(path, str):
         raise TypeError(f"path must be a string, got {type(path).__name__}")
     path = unicodedata.normalize("NFC", path)
     parts = path.split("/")
     if (
         path == ""
-        or "\\" in path
         or "\0" in path
         or path.startswith("/")
-        or pathlib.PureWindowsPath(path).drive
         or any(p in ("", ".", "..") for p in parts)
+        or (("\\" in path or pathlib.PureWindowsPath(path).drive) and not literal(path))
     ):
         raise ArchivistError(f"malformed vault-relative path: {path!r}")
     return path
+
+
+def _literal_posix_source(root: pathlib.Path, state: pathlib.Path) -> Callable[[str], bool]:
+    """Check for POSIX names that only look like Windows paths.
+
+    In: the notes root and the source-state file.
+    Out: a predicate, true on POSIX when the path exists under root (without following
+    a final symlink) or already has a state record (a deleted source being dropped).
+    Why: such names must commit end to end; the Rust core still decides what is a source.
+    """
+    recorded: set[str] | None = None
+
+    def check(path: str) -> bool:
+        nonlocal recorded
+        if os.name != "posix":
+            return False
+        if os.path.lexists(root.joinpath(*path.split("/"))):
+            return True
+        if recorded is None:
+            try:
+                files = json.loads(state.read_bytes()).get("files", {})
+                recorded = set(files) if isinstance(files, dict) else set()
+            except (OSError, ValueError, AttributeError):
+                recorded = set()  # the core reports a corrupt state itself
+        return path in recorded
+
+    return check
 
 
 def commit_state(
@@ -274,16 +307,17 @@ def commit_state(
     if isinstance(paths, (str, bytes)):
         raise TypeError("paths must be an iterable of path strings, not a string")
     root_path = _root(root)
+    state = _state_path(root_path, state_path)
+    literal = _literal_posix_source(root_path, state)
     expected: dict[str, str | None] = {}
     if isinstance(paths, Mapping):
         for path, hash_ in paths.items():
             if not isinstance(hash_, str):
                 raise TypeError(f"hash for {path!r} must be a string")
-            expected[_commit_path(path)] = hash_
+            expected[_commit_path(path, literal)] = hash_
     else:
         for path in paths:
-            expected[_commit_path(path)] = None
-    state = _state_path(root_path, state_path)
+            expected[_commit_path(path, literal)] = None
     _require_manifest_core()
     with _core_errors():
         _core.commit_state(

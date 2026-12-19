@@ -356,6 +356,7 @@ class WriteReport(BaseModel):
     errors: tuple[WriteProblem, ...]
     state: WriterState
     repairs: tuple[WriteRepair, ...] = ()
+    published: bool = True  # False: a correction changed after reading, so nothing was written
 
 
 WriterPlan.model_rebuild()
@@ -1070,7 +1071,9 @@ def read_corrections(
 def _corrected_snapshot(snap: VaultSnapshot, corrections: CorrectionRead) -> VaultSnapshot:
     if snap.root_binding != corrections.root_binding:
         raise ArchivistError("correction observations belong to a different vault snapshot")
-    aliases: dict[str, AliasesFile] = {}
+    # An edited aliases file stays authoritative (D101) even while its edit is unresolved:
+    # start from the leniently parsed rows, then prefer accepted user-managed rows.
+    aliases: dict[str, AliasesFile] = {item.path: item for item in snap.user_aliases}
     for path, state in corrections._known_states.items():
         if state.user_managed_aliases:
             aliases[path] = AliasesFile(path=path, rows=tuple(
@@ -1418,8 +1421,18 @@ def _mention_rules(
     return tuple(trusted)
 
 
-def _input_fingerprint(files: Iterable[str], hashes: Mapping[str, str]) -> str:
-    return _fingerprint_parts([(file, hashes.get(file)) for file in sorted(set(files))])
+def _input_fingerprint(files: Iterable[str], hashes: Mapping[str, str]) -> str | None:
+    """Fingerprint of the sources behind a generated section, or None if one is unknown.
+
+    In: contributing source paths and their known content hashes.
+    Out: a stable sha256 fingerprint; None when any contributing hash is unknown.
+    Why: S-8 drops a user replacement only when a source really changed, never because
+    an unrelated blocked or unparsable companion hid its media hash.
+    """
+    pairs = [(file, hashes.get(file)) for file in sorted(set(files))]
+    if any(digest is None for _, digest in pairs):
+        return None
+    return _fingerprint_parts(pairs)
 
 
 def _trusted_header(file: RenderedFile) -> tuple[tuple[str, str | tuple[str, ...]], ...]:
@@ -1493,6 +1506,9 @@ def plan(
         if corrections is None:
             return (), None
         prior_paths, priors = prior_corrections(identity, paths)
+        if fingerprint is None:  # a contributing source hash is unknown: keep the prior binding
+            known = {prior.source_fingerprint for prior in priors if prior.source_fingerprint is not None}
+            fingerprint = known.pop() if len(known) == 1 else None
         replacements = tuple(dict.fromkeys(
             rep for prior in priors for rep in prior.replacements if rep.source_fingerprint == fingerprint
         ))
@@ -1603,6 +1619,11 @@ def plan(
         e.path: e.sources[0] for e in snap.manifest if e.kind == "companion" and e.sources
     }
     raw_hashes = dict(snap.text_hashes)
+    for entry in snap.manifest:  # last trusted media hash of a blocked or unparsable companion
+        header = dict(entry.correction.header) if entry.correction is not None else {}
+        digest = header.get("source_hash")
+        if entry.kind == "companion" and entry.sources and isinstance(digest, str):
+            raw_hashes.setdefault(entry.sources[0], digest)
     raw_hashes.update({item.source: item.source_hash for item in converter.values()})
     entity_types: dict[tuple[str, str], set[str]] = {}
     alias_evidence: dict[frozenset[str], list[CorrectionRemoval]] = {}
@@ -1961,7 +1982,7 @@ def write(
         if errors:
             return WriteReport(
                 written=(), removed=(), kept_edited=tuple(sorted(kept | {error.path for error in errors})),
-                pending_aliases=(), errors=tuple(errors), state=plan.previous,
+                pending_aliases=(), errors=tuple(errors), state=plan.previous, published=False,
             )
     tombstones = {path: (identity, state) for identity, path, state in plan.retire}
     restored: dict[str, SavedEntity] = {}
@@ -2049,7 +2070,9 @@ def write(
             continue
         if stale_path in protected_paths or stale_path in actual.values():
             continue  # a failed move keeps its prior page; never delete a reused path
-        if stale_path in verified and stale_path not in carried and stale_path not in tombstones:
+        observed = corrections._observations.get(stale_path) if corrections is not None else None
+        carries = observed is None or bool(observed.state.removals or observed.state.replacements)
+        if stale_path in verified and stale_path not in carried and stale_path not in tombstones and carries:
             kept.add(stale_path)
             errors.append(WriteProblem(path=stale_path, message="No safe destination for accepted correction; original kept"))
             continue

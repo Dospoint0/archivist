@@ -162,6 +162,24 @@ def _rebuild_txtai_index(
     rebuild_index(data_dir, profile, documents, expected_marker=expected_marker)
 
 
+def _with_index_runtime(cache_dir: Path, call: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a txtai entry point so the index runtime starts with the app cache.
+
+    In: the app-owned cache directory and the txtai-backed callable.
+    Out: the same callable, first running `initialize_index_runtime(cache_dir)`.
+    Why: otherwise the first vault's index folder becomes the process-wide torch cache;
+    initialization stays lazy so `status` still loads nothing.
+    """
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        from archivist.index import initialize_index_runtime
+
+        initialize_index_runtime(cache_dir)
+        return call(*args, **kwargs)
+
+    return wrapped
+
+
 @dataclass(frozen=True, kw_only=True)
 class Components:
     """Every heavy dependency of the engine, in one injectable object."""
@@ -173,6 +191,7 @@ class Components:
     )
     index_marker: Callable[[Path], str | None] | None = None
     rebuild_index: IndexRebuilder | None = None
+    index_cache_dir: Path | None = None  # app-owned txtai/torch cache, set up before first index use
 
     def __post_init__(self) -> None:
         if self.open_index is _open_txtai_index:
@@ -180,6 +199,11 @@ class Components:
                 object.__setattr__(self, "index_marker", _txtai_marker)
             if self.rebuild_index is None:
                 object.__setattr__(self, "rebuild_index", _rebuild_txtai_index)
+            if self.index_cache_dir is not None:
+                cache = self.index_cache_dir
+                object.__setattr__(self, "open_index", _with_index_runtime(cache, self.open_index))
+                if self.rebuild_index is _rebuild_txtai_index:
+                    object.__setattr__(self, "rebuild_index", _with_index_runtime(cache, _rebuild_txtai_index))
         if isinstance(self.scan_dpi, bool) or not isinstance(self.scan_dpi, int) or self.scan_dpi < 1:
             raise ValueError(f"scan_dpi must be a positive int, got {self.scan_dpi!r}")
 
@@ -1016,7 +1040,10 @@ class _Sync:
                     existing_parent=self.physical.get(_parent(path), _parent(path)),
                 )
             except EditedFileError:
-                self.issue(path, "convert", f"companion {requested} has your corrections; kept as is")
+                if any(issue.path == requested for issue in self.issues):
+                    self.failed.add(path)  # the correction problem is already reported once
+                else:
+                    self.issue(path, "convert", f"companion {requested} has your corrections; kept as is")
                 continue
             except (ArchivistError, OSError) as exc:
                 self.issue(path, "write", exc)
@@ -1210,6 +1237,8 @@ class _Sync:
 
     def write_problems(self, plan: writers.WriterPlan, report: writers.WriteReport) -> None:
         """A failed folder output affects its descendants, including deleted sources."""
+        if not report.published:
+            self.fail_subtree("")  # nothing was written, so no source reached every store
         by_path = {f.requested_path: f for f in plan.files}
         reported = {issue.path for issue in self.issues if issue.step == "write"}  # D58 read issues
         for problem in report.errors:
