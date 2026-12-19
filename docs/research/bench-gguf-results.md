@@ -148,3 +148,27 @@ Strict parsing requires a bare digit from 0 to 8. Qwen frequently copied the bra
 With brackets allowed, plain Qwen and its gated variants still had three invalid lines per ranked pass and two shuffled. All adjudication outputs resolved. Hard gate plus adjudication returned all 58 available facts in ranked order (35 singles and 11 complete pairs), correctly declined 21 negatives and returned unrelated passages on three. It missed one additional fact after shuffling and returned unrelated passages on four negatives. The two ranked incomplete cases, notes-013 and notes-022, each lacked a required fact in retrieval.
 
 The hard gate skipped nine calls, saving time relative to full adjudication. Reading all eight passages cost about 8.2 seconds per ranked pass, more than the saved Qwen time. Qwen alone was faster than every hybrid. The earlier one-note timing cannot be transferred to this workload. The 504 monitored generations peaked at 3,690,070,016 sampled bytes. These are paired offline comparisons on a small synthetic set. Confirm the parser, threshold and routing on fresh cases before drawing deployment conclusions.
+
+## Scaled note fixtures, 2026-12-19
+
+Prepared inputs only. The preceding excerpt comparison measured selection. It did not evaluate Qwen's ability to compose an answer or qualify an inference.
+
+Use the [frozen expanded study downloads](retrieval-benchmark.md#round-four--expanded-sources-and-answer-generation) in `tests/tmp/expanded/` and run the following command from the repository root with a fresh output path.
+
+```sh
+.venv/bin/python -m scripts.prepare_note_vaults tests/tmp/scale-v1
+```
+
+Index only one size's `vault/` at a time. Each larger snapshot retains the previous files byte for byte. The sibling `manifest.json` records SHA-256 per file. The root `questions.jsonl` stays outside the index. Its SHA-256 is `321100b3bf9b860ae27799b0f1b4fb994e5f0d3639609a0c65c8a5f83f18e5b3`. No models or private files are needed. The generator checks the existing download digest, including the books, but uses only SQuAD article text as background. Keep generated files local.
+
+| Snapshot | Target notes | Similar event notes | Background prose |
+|---|---:|---:|---:|
+| 100 | 100 | 0 | 0 |
+| 500 | 100 | 200 | 200 |
+| 2,000 | 100 | 950 | 950 |
+
+Twenty fictional events each have a draft, a venue correction, a stock ledger, a delivery memo and historical usage. Other editions of the same activities have distinct identifiers and competing facts. The largest snapshot includes 900 individual paragraphs and 50 five-paragraph documents. The 200 questions stay fixed. Hold out four entire events (40 cases) for validation. The other 160 are for development. Templates recur across splits and every question names its event. This tests interference during search with explicit identifiers. It cannot establish generalization to loosely worded requests, real personal notes or long-document reasoning.
+
+The 140 answerable cases include 20 each for lookup, paraphrase, correction, cross-note synthesis, calculation, sufficiency and conditional projection. The remaining 60 ask for omitted details. Each target event records just one of four details about opening time, opener, approval and price. The additional events record all four.
+
+For an offline two-stage evaluation, supply the question and searchable documents only. Score evidence against all required source spans in `answers` with `scripts.retrieval_scores.answer_key`. These 220 premise references include repeated use of the same facts. Grade the natural-language response separately against `target`, which is a number, a semantic reference, or null for missing information. A projection must preserve the stated assumption. A correct answer may require arithmetic or multiple passages. A single passage per question and literal string matching cannot evaluate all cases. Keep the original selected passages available separately from any generated explanation.
