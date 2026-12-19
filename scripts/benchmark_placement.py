@@ -159,14 +159,14 @@ def benchmark(arm, uuid, scratch, output):
                     print(arm, qid, row["outcome"], round(row["cycle"], 3), flush=True)
 
 
-def run(arm, directory, nvml):
-    """In chosen arm and idle device. Monitor child through teardown and abort on contention or cap breach."""
+def run(arm, directory, nvml, *, worker_fn=benchmark, workload=None):
+    """In chosen arm, optional workload and idle device. Monitor child through teardown and abort on contention or cap breach."""
     if any((directory / f"{arm}{suffix}").exists() for suffix in (".jsonl", "-memory.json")):
         raise FileExistsError(f"choose a fresh output directory for {arm}")
     sampler = gpu.idle(nvml)
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        args = arm, nvml.device.uuid, Path(tmp).resolve(), directory / f"{arm}.jsonl"
-        worker = multiprocessing.get_context("spawn").Process(target=benchmark, args=args)
+        args = arm if workload is None else workload, nvml.device.uuid, Path(tmp).resolve(), directory / f"{arm}.jsonl"
+        worker = multiprocessing.get_context("spawn").Process(target=worker_fn, args=args)
         worker.start()
         try:
             while worker.is_alive():
