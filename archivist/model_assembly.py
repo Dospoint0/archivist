@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
+from importlib.resources import files as resources
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -21,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from archivist.catalog import (
     Artifact, Backend, Catalog, HardwareInfo, ProbeError, Profile, Role, Selection, Solo,
-    load_catalog, probe_hardware, rank_models, select_models,
+    is_preset, load_catalog, probe_hardware, rank_models, select_models,
 )
 from archivist.model_adapters import RuntimeModelSet
 from archivist.runtime import (
@@ -39,7 +40,7 @@ __all__ = ["complete_setup", "default_components", "plan_setup"]
 
 _Nonempty = Annotated[str, Field(min_length=1)]
 _Sha256 = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
-_PURPOSE = "Install Archivist's proven model profiles"
+_PURPOSE = "Install Archivist's selected model profiles"
 
 
 class _Record(BaseModel):
@@ -97,7 +98,7 @@ class _ReleaseEvidence(_Record):
     builds: tuple[_RuntimeBuild, ...]
 
 
-# Intentionally empty: no real benchmark has qualified for release yet.
+# Additional ranked releases are independent of the owner-selected preset.
 _RELEASES: tuple[_ReleaseEvidence, ...] = ()
 
 
@@ -192,8 +193,14 @@ def _validate_execution(bound: _BoundProfile) -> None:
 
 
 def _bound_profiles(catalog: Catalog, selection: Selection) -> tuple[_BoundProfile, ...]:
+    releases = _RELEASES
+    if is_preset(catalog):
+        pinned = _ReleaseEvidence.model_validate_json(resources("archivist").joinpath("_release.json").read_bytes())
+        if pinned.fingerprint != "sha256:1bf78170e23a93b417aac830194bf2cf581fd0facd947461b5ecc2b0110e1796":
+            raise ModelRuntimeError("unexpected preset execution fingerprint")
+        releases = (pinned,)
     release = next((
-        item for item in _RELEASES
+        item for item in releases
         if item.fingerprint == _release_fingerprint(catalog, item.executables, item.builds)
     ), None)
     if release is None:
@@ -237,6 +244,10 @@ def _bound_profiles(catalog: Catalog, selection: Selection) -> tuple[_BoundProfi
 
 
 def _selected_peaks(catalog: Catalog, hardware: HardwareInfo, selection: Selection) -> tuple[dict[str, int], int]:
+    if is_preset(catalog):
+        # Conservative admission reservation. CPU indexing uses no GPU layers.
+        return {c.profile_id: 0 if c.role == "embedding" else 4_000_000_000
+                for c in selection.ingest}, 4_000_000_000
     # Use the same ranking and exact workload/UUID; never estimate from bytes
     # on disk or add up individual peaks for the ask group.
     ask = (
@@ -280,6 +291,8 @@ def _resolve(data_dir: Path, dev_repo_root: Path | None) -> _Resolved:
         dev_repo_root=dev_repo_root,
     )
     artifacts = {item.path: item for bound in profiles for item in bound.artifacts}
+    if is_preset(catalog):
+        artifacts.update((file.path, file) for model in catalog.models for file in model.artifacts)
     return _Resolved(
         catalog, selection, profiles, store, tuple(artifacts[path] for path in sorted(artifacts)),
         ingest_peaks, ask_peak,
@@ -287,7 +300,7 @@ def _resolve(data_dir: Path, dev_repo_root: Path | None) -> _Resolved:
 
 
 def plan_setup(data_dir: Path, *, dev_repo_root: Path | None = None) -> DownloadPlan:
-    """Read-only plan for the proven selection; display it before asking for consent."""
+    """Read-only plan for the selected profiles; display it before asking for consent."""
     resolved = _resolve(data_dir, dev_repo_root)
     return plan_downloads(resolved.store, resolved.artifacts, purpose=_PURPOSE)
 
@@ -439,7 +452,8 @@ class _ReleaseRuntimeManager(RuntimeManager):
             raise ModelRuntimeError(f"selected NVIDIA device {gpu_uuid!r} is unavailable: {detail}")
         peak = resolved.ask_peak if key[0] == "ask" else resolved.ingest_peaks[key[1]]
         if min(device.total_vram_bytes, device.free_vram_bytes) < peak:
-            raise ModelRuntimeError(f"GPU {gpu_uuid!r} lacks the measured {peak} bytes of VRAM for {key[0]}")
+            basis = "required" if is_preset(resolved.catalog) else "measured"
+            raise ModelRuntimeError(f"GPU {gpu_uuid!r} lacks the {basis} {peak} bytes of VRAM for {key[0]}")
         for profile, _ in group:
             if hardware.total_ram_bytes < profile.min_system_ram_bytes or (
                 profile.min_cuda_compute is not None
@@ -466,7 +480,13 @@ def default_components(data_dir: Path | None = None) -> Components:
         and execution.embedding_prefixes is not None
     }
     manager = _ReleaseRuntimeManager(resolved, files)
-    models = RuntimeModelSet(resolved.catalog, resolved.selection, manager, embedding_prefixes=prefixes)
+    selector = None
+    if is_preset(resolved.catalog):
+        from archivist.evidence import EvidenceSelector
+
+        selector = EvidenceSelector(tuple(f for f in files if f.artifact.path.startswith("readers/")))
+    models = RuntimeModelSet(resolved.catalog, resolved.selection, manager,
+                             embedding_prefixes=prefixes, selector=selector)
     return Components(
         models=models, scan_dpi=image.scan_dpi, index_cache_dir=root.resolve() / "cache" / "torch",
     )

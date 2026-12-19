@@ -1157,6 +1157,7 @@ class LlamaProfileSettings(_Record):
     projector_path: str | None
     chat_handler: str | None
     min_free_vram_bytes: Annotated[int, Field(ge=0)]
+    cpu_retrieval: bool = False
 
     @model_validator(mode="after")
     def _validate_projector(self) -> LlamaProfileSettings:
@@ -1460,7 +1461,7 @@ def _offload_token_embedding(bindings: Any, index: int) -> Iterator[None]:
 
 
 class LlamaCppBackend:
-    """Real llama.cpp loader: full GPU offload on one device, or a typed failure."""
+    """Real llama.cpp loader: explicit CPU retrieval or full GPU offload on one device."""
 
     def __init__(self, runtime_id: str, settings: Mapping[str, LlamaProfileSettings]) -> None:
         if not runtime_id:
@@ -1522,7 +1523,19 @@ class LlamaCppBackend:
                     else:
                         local[name] = str(real)
                 roles = tuple(item.role for item in profile.roles)
-                handle = self._load(llama_cpp, profile.id, roles, settings, local, index, native=native)
+                if settings.cpu_retrieval:
+                    if roles not in (("embedding",), ("reranker",)) or not settings.embedding:
+                        raise ModelRuntimeError("CPU placement is limited to retrieval profiles")
+                    llama = llama_cpp.Llama(
+                        model_path=local[settings.model_path], n_gpu_layers=0,
+                        offload_kqv=False, op_offload=False, embedding=True,
+                        pooling_type=settings.pooling_type, n_ctx=settings.n_ctx,
+                        n_batch=settings.n_batch, n_ubatch=settings.n_ubatch,
+                        flash_attn=settings.flash_attn, n_threads=4, n_threads_batch=4, verbose=False,
+                    )
+                    handle = LlamaCppHandle(profile.id, roles, llama)
+                else:
+                    handle = self._load(llama_cpp, profile.id, roles, settings, local, index, native=native)
             return handle
         except BaseException as exc:
             if handle is not None:  # A verified path changed during the native load.

@@ -77,7 +77,9 @@ def test_packaged_catalog_does_not_claim_evidence(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "pynvml", None)
     monkeypatch.setitem(sys.modules, "psutil", None)
     catalog = load_catalog()
-    assert (catalog.models, catalog.profiles, catalog.benchmarks) == ((), (), ())
+    assert catalog.benchmarks == ()
+    assert len(catalog.profiles) == len(catalog.models) == 6
+    assert catalog.policy.answer_suite_id == "qwen_all_check"
 
 
 @pytest.mark.parametrize("changes", [

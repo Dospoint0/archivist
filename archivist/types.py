@@ -125,7 +125,7 @@ class Passage(BaseModel):
 
 
 class Claim(BaseModel):
-    """One sentence of an answer with its verbatim supporting quote (D48)."""
+    """A cited excerpt (text equals quote) or a supported drafted sentence (D48)."""
 
     model_config = _MODEL_CONFIG
 
@@ -144,7 +144,7 @@ class DraftAnswer(BaseModel):
 
 
 class Answer(BaseModel):
-    """Output of Verify (D48, S-16)."""
+    """Checked excerpts or output of Verify (D48, S-16)."""
 
     model_config = _MODEL_CONFIG
 

@@ -1,5 +1,7 @@
 # Answer drafting
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). Draft generation applies to injected groups without a selector. The default returns selected excerpts directly.
+
 SPEC D4, D17, D38, D40, D47–48, D77; sweep S-15–S-17 and S-30. Module `archivist.answer`; stdlib and pydantic. Typed objects from types.md. This stage drafts only; Verify and the engine own acceptance and retry. No I/O, native runtimes, file reads or model acquisition in this module.
 
 ```python

@@ -1,6 +1,12 @@
 # Progress
 
-Updated by the lead agent after each module passes.
+## 2026-12-19 default
+
+The [fixed CPU retrieval and single-GPU reviewer](docs/research/no-switch.md)
+supersedes the historical empty release catalog and draft-first CLI notes below.
+Setup verifies all 20 files. Text sync, repeated questions, an abstention and
+mixed-media adapter loading passed locally. Full complex-answer scoring remains
+the next research run. Historical module results follow.
 
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |

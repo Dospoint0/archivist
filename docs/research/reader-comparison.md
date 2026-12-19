@@ -38,7 +38,7 @@ for stage in original scaled; do
 done
 ```
 
-For a separate complex-answer run, set READER to the selected reader name. Every question is run even if the gate would block it. The diagnostic control appends the original full notes for any missing premises using reference files. The main trial never sees these additions. Judge the response against the target and the actual passages, separately from ID selection. Supplemented results are unavailable to the live pipeline.
+For a separate complex-answer run, set `READER=tiny` and follow the [current runbook](no-switch.md). The export joins the recorded qwen_all_check gate. Every question is run even if the gate would block it. The diagnostic control appends the original full notes for any missing premises using reference files. The main trial never sees these additions. Judge the response against the target and the actual passages, separately from ID selection. Supplemented results are unavailable to the live pipeline.
 
 ```sh
 .venv/bin/python -m scripts.reader_replay answer "$out/answer.sqlite3" --reader "$READER"

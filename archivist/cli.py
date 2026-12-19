@@ -122,10 +122,13 @@ def _render(answer: Answer) -> str:
         if answer.closest_note:
             lines.append(f"Closest note: {answer.closest_note}")
         return "\n".join(lines)
-    lines = [answer.claims[0].text, ""]
-    for claim in answer.claims:
-        lines.append(f"- {claim.text}")
-        lines.append(f"  \"{claim.quote}\" — {_cite(claim.source)}")
+    if all(c.text == c.quote for c in answer.claims):
+        lines = [f'"{c.text}" — {_cite(c.source)}' for c in answer.claims]
+    else:
+        lines = [answer.claims[0].text, ""]
+        for claim in answer.claims:
+            lines.append(f"- {claim.text}")
+            lines.append(f"  \"{claim.quote}\" — {_cite(claim.source)}")
     if answer.status == "partial":
         lines.append("")
         lines.append("Partial answer: statements that could not be verified were left out.")
@@ -290,13 +293,14 @@ def chat(root: Annotated[Optional[str], typer.Argument(help="Notes folder (defau
 def probe(
     force: Annotated[bool, typer.Option("--force", help="Probe again now (no cached probe is kept yet).")] = False,
 ) -> None:
-    """Check the GPU and report the proven model plan for this machine."""
+    """Check the GPU and report the selected model plan for this machine."""
     from archivist import catalog
 
     del force  # every probe is fresh; there is no stored result to bypass yet
     try:
         hardware = catalog.probe_hardware()
-        result = catalog.select_models(catalog.load_catalog(), hardware)
+        metadata = catalog.load_catalog()
+        result = catalog.select_models(metadata, hardware)
     except (ArchivistError, OSError, RuntimeError) as exc:
         raise _fail(exc) from exc
     typer.echo(f"NVIDIA: {hardware.nvidia_status}" + (f" ({hardware.nvidia_detail})" if hardware.nvidia_detail else ""))
@@ -309,10 +313,16 @@ def probe(
     typer.echo(f"RAM: {hardware.total_ram_bytes / 1e9:.1f} GB")
     if result.selection is not None:
         selection = result.selection
-        typer.echo(f"Proven model plan on GPU {selection.gpu_uuid}:")
+        pinned = catalog.is_preset(metadata)
+        label = "Fixed model plan" if pinned else "Proven model plan"
+        typer.echo(f"{label} on GPU {selection.gpu_uuid}:")
         for choice in selection.ingest:
             typer.echo(f"- {choice.role}: {choice.profile_id}")
         group = selection.ask
+        if pinned:
+            typer.echo(f"- CPU: {group.embedding_profile_id}, {group.reranker_profile_id}, TinyRoBERTa, DeBERTa")
+            typer.echo(f"- GPU: {group.answer_profile_id} (qwen_all_check)")
+            return
         typer.echo(
             f"- ask: embedding {group.embedding_profile_id}, reranker {group.reranker_profile_id}, "
             f"answer {group.answer_profile_id}, support check {'on' if group.support_check else 'off'}"
@@ -329,7 +339,7 @@ def probe(
 def setup(
     yes: Annotated[bool, typer.Option("--yes", help="Approve the displayed download plan.")] = False,
 ) -> None:
-    """Verify local models or explicitly install missing proven model files."""
+    """Verify local models or explicitly install missing selected model files."""
     from archivist.model_assembly import complete_setup, plan_setup
     from archivist.runtime import DownloadConsent
 

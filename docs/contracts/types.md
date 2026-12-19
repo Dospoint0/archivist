@@ -1,5 +1,7 @@
 # Shared typed objects — contract
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). Default claims contain the full selected passage in both text and quote, with the original file and location. The existing JSON shape is preserved.
+
 Module: `archivist.types` (Python, pydantic per docs/contracts/common.md: strict, frozen, extra forbidden, tuples). Used by extraction, Summarizer, writers, index, search, answer, verify, engine and CLI.
 SPEC: D47, D48, D82, D78, D88–D92, sweep S-15, S-16. Provisional: P-61 to P-66 (PROGRESS.md).
 

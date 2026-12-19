@@ -36,7 +36,7 @@ from archivist.index import EmbeddingProfile, IndexDocument, IndexHit, _spans
 from archivist.scan import Manifest, ScanResult, commit_state, hash_file, scan
 from archivist.search import Ranker, search
 from archivist.summarizer import SummaryItem, SummaryModel, summarize_entity, summarize_folder
-from archivist.types import Answer, Claim, Entity, ExtractionResult
+from archivist.types import Answer, Citation, Claim, Entity, ExtractionResult
 from archivist.verify import check_claim
 
 __all__ = [
@@ -107,6 +107,7 @@ class AskModels:
     ranker: Ranker
     answer: AnswerModel
     support_check: Callable[[Claim, str], bool] | None = None  # D77-qualified group only
+    select: Callable[[str, tuple[str, ...]], int] | None = None
 
 
 @runtime_checkable
@@ -661,7 +662,7 @@ class Engine:
     # ask ----------------------------------------------------------------------------------
 
     def ask(self, root: str | os.PathLike, question: str) -> Answer:
-        """Search the last published index once, draft, verify, retry once (P-99)."""
+        """In root and question. Search once and return checked excerpts or verify injected drafts."""
         if not isinstance(question, str):
             raise TypeError("question must be a str")
         root_path = _root(root)
@@ -681,6 +682,21 @@ class Engine:
                     return Answer(
                         summary="", claims=(), status="not_found", closest_note=found.closest_note
                     )
+                if group.select is not None:
+                    texts = tuple(p.text for p in found.passages)
+                    selected = [group.select(line, texts) for line in question.splitlines() if line.strip()]
+                    held = []
+                    for number in dict.fromkeys(selected):
+                        if not number:
+                            continue
+                        if not 1 <= number <= len(texts):
+                            raise ArchivistError("invalid evidence ID")
+                        p = found.passages[number - 1]
+                        held.append(Claim(text=p.text, quote=p.text, source=Citation(file=p.file, location=p.location)))
+                    if not held:
+                        return Answer(summary="", claims=(), status="not_found", closest_note=found.closest_note)
+                    return Answer(summary=held[0].text, claims=tuple(held),
+                                  status="verified" if all(selected) else "partial")
                 check = group.support_check if group.support_check is not None else extractive_check
                 extractive = group.support_check is None
                 attempt = draft_attempt(question, found.passages, group.answer, extractive=extractive)

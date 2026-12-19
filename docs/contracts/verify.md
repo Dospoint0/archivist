@@ -1,5 +1,7 @@
 # Verify — contract
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). Default excerpts are copied directly by ID after a separate relevance check. The draft verification rules below apply only when no selector is supplied.
+
 Module: `archivist.verify` (Python; VER-7, P-67). Read docs/contracts/common.md and docs/contracts/types.md first.
 SPEC: D17, D38, D40, D47, D48, D77; sweep S-16, S-18, S-19, S-20. Provisional: P-67 to P-70.
 

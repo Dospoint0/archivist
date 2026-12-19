@@ -1,0 +1,183 @@
+{
+  "fingerprint": "sha256:1bf78170e23a93b417aac830194bf2cf581fd0facd947461b5ecc2b0110e1796",
+  "executables": [
+    {
+      "profile_id": "qwen3-embedding-ctx1024-in480",
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "execution": {
+        "backend": "llama_cpp",
+        "settings": {
+          "model_path": "gguf/Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "n_ctx": 1024,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "embedding": true,
+          "pooling_type": 3,
+          "flash_attn": true,
+          "chat_format": null,
+          "projector_path": null,
+          "chat_handler": null,
+          "min_free_vram_bytes": 0,
+          "cpu_retrieval": true
+        },
+        "embedding_prefixes": [
+          "",
+          "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+        ],
+        "scan_dpi": null
+      }
+    },
+    {
+      "profile_id": "jina-tiny",
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "execution": {
+        "backend": "llama_cpp",
+        "settings": {
+          "model_path": "gguf/jina-reranker-v1-tiny-en-Q8_0.gguf",
+          "n_ctx": 512,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "embedding": true,
+          "pooling_type": 4,
+          "flash_attn": true,
+          "chat_format": null,
+          "projector_path": null,
+          "chat_handler": null,
+          "min_free_vram_bytes": 0,
+          "cpu_retrieval": true
+        },
+        "embedding_prefixes": null,
+        "scan_dpi": null
+      }
+    },
+    {
+      "profile_id": "qwen35-4b",
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "execution": {
+        "backend": "llama_cpp",
+        "settings": {
+          "model_path": "gguf/Qwen3.5-4B-Q4_K_M.gguf",
+          "n_ctx": 4096,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "embedding": false,
+          "pooling_type": null,
+          "flash_attn": true,
+          "chat_format": null,
+          "projector_path": null,
+          "chat_handler": null,
+          "min_free_vram_bytes": 0,
+          "cpu_retrieval": false
+        },
+        "embedding_prefixes": null,
+        "scan_dpi": null
+      }
+    },
+    {
+      "profile_id": "qwen35-2b",
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "execution": {
+        "backend": "llama_cpp",
+        "settings": {
+          "model_path": "gguf/Qwen3.5-2B-Q4_K_M.gguf",
+          "n_ctx": 4096,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "embedding": false,
+          "pooling_type": null,
+          "flash_attn": true,
+          "chat_format": null,
+          "projector_path": null,
+          "chat_handler": null,
+          "min_free_vram_bytes": 0,
+          "cpu_retrieval": false
+        },
+        "embedding_prefixes": null,
+        "scan_dpi": null
+      }
+    },
+    {
+      "profile_id": "qwen35-08b-vision",
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "execution": {
+        "backend": "llama_cpp",
+        "settings": {
+          "model_path": "gguf/Qwen3.5-0.8B-Q8_0.gguf",
+          "n_ctx": 4096,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "embedding": false,
+          "pooling_type": null,
+          "flash_attn": true,
+          "chat_format": null,
+          "projector_path": "gguf/Qwen3.5-0.8B-mmproj-F16.gguf",
+          "chat_handler": "Qwen25VLChatHandler",
+          "min_free_vram_bytes": 0,
+          "cpu_retrieval": false
+        },
+        "embedding_prefixes": null,
+        "scan_dpi": 150
+      }
+    },
+    {
+      "profile_id": "whisper-small",
+      "runtime_id": "ct2-fp16",
+      "execution": {
+        "backend": "faster_whisper",
+        "compute_type": "float16"
+      }
+    }
+  ],
+  "builds": [
+    {
+      "runtime_id": "gguf-bench-llama-cpp-python-0.3.19-cu124",
+      "backend": "llama_cpp",
+      "distributions": [
+        {
+          "name": "llama-cpp-python",
+          "version": "0.3.19",
+          "files": [
+            {
+              "path": "llama_cpp/lib/libllama.so",
+              "sha256": "sha256:f8e2ff5c5b7e811d65c119cb5633779b61e5f028ea0f2a855d707e644cdf03cf"
+            },
+            {
+              "path": "llama_cpp/lib/libggml-cuda.so",
+              "sha256": "sha256:7e4854c06ac1de4d845816c6a082337509efc62ae2f05837fb3798beb4a7d727"
+            },
+            {
+              "path": "llama_cpp/llama.py",
+              "sha256": "sha256:ccb062343652fd6f83d41b957b16c37dddea0a12329d791e1b05eb944fbb5bf3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "runtime_id": "ct2-fp16",
+      "backend": "faster_whisper",
+      "distributions": [
+        {
+          "name": "faster-whisper",
+          "version": "1.2.1",
+          "files": [
+            {
+              "path": "faster_whisper/transcribe.py",
+              "sha256": "sha256:5d5ffb00018561d3d529b2c72e1d9f5fff055bea725f3cccc7c6c67f5cc8ffe4"
+            }
+          ]
+        },
+        {
+          "name": "ctranslate2",
+          "version": "4.9.2",
+          "files": [
+            {
+              "path": "ctranslate2/_ext.cpython-312-x86_64-linux-gnu.so",
+              "sha256": "sha256:532b2a07beaa4aa5e2efb208a6e9865b04facbdfc04b1487a5991de3cbff27e2"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

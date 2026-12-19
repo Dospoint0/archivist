@@ -1,7 +1,7 @@
 """Regression tests for shared selection calls and separated answer evaluation.
 
 Index: test_decode, test_evidence, test_stages_are_separate, test_summary, test_supplement,
-test_citations, test_reader_consensus, test_binary_reader_veto.
+test_citations, test_reader_consensus, test_binary_reader_veto, test_checked_gate.
 """
 import pytest
 
@@ -108,3 +108,21 @@ def test_binary_reader_veto(monkeypatch):
     assert counts[100, "tiny+deberta"]["direct"] == 0
     assert counts[100, "deberta_pool"]["direct"] == 0
     assert counts[100, "agreement_or_decision"]["direct"] == 1
+
+
+def test_checked_gate(tmp_path):
+    """In mixed methods and sizes. Keep one qwen_all_check decision per scaled question or fail."""
+    import json
+
+    path = tmp_path / "final-traces.jsonl"
+    row = dict(trial=100, key="a", question="?", split="validation", method="qwen_all_check",
+               number=0, invalid=True)
+    with path.open("w") as stream:
+        for change in ({}, {"method": "qwen_narrow_first"}, {"split": "original"},
+                       {"trial": 500, "number": 2, "invalid": False}):
+            print(json.dumps(row | change), file=stream)
+    assert score.checked_gate(tmp_path) == {(100, "a", "?"): (0, True), (500, "a", "?"): (2, False)}
+    with path.open("a") as stream:
+        print(json.dumps(row), file=stream)
+    with pytest.raises(ValueError, match="duplicate"):
+        score.checked_gate(tmp_path)

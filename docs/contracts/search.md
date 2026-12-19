@@ -1,5 +1,7 @@
 # Search
 
+[Current CLI preset](../research/no-switch.md#runtime-contract) (2026-12-19). The default uses CPU Qwen3 embeddings and CPU Jina tiny reranking. Retrieval order supplies the stable one-based IDs for each ask.
+
 SPEC D17, D19, D29, D34, D38, D40, D47, D48, D70, D76 and S-13, S-14. Module `archivist.search` (Python). See types.md and index.md. Search borrows the resident profile/index handles; no filesystem writes or backend/model acquisition in this module.
 
 ```python
