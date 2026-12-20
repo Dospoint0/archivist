@@ -572,7 +572,7 @@ class RuntimeModelSet:
 
                 if cached is None:
                     self._ask_embedding = cached = self._embedding(emb_loan, embedding)
-                answer_model = LlamaTextModel(answer_loan, answer, "answer")
+                answer_model = None if self._selector else LlamaTextModel(answer_loan, answer, "answer")
                 ranker = _Ranker(rank_loan, reranker)
                 try:
                     select = None
@@ -580,7 +580,7 @@ class RuntimeModelSet:
                         def select(question: str, texts: tuple[str, ...]) -> int:
                             """In retrieved text. Out checked ID within this loan or a typed failure."""
                             with _backend(answer.id, "select indexed evidence"):
-                                return self._selector.select(answer_loan.get().llama, question, texts)
+                                return self._selector.select(answer_loan.get(), question, texts)
 
                     yield AskModels(cached, ranker, answer_model, support_check=check, select=select)
                 finally:

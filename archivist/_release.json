@@ -1,5 +1,5 @@
 {
-  "fingerprint": "sha256:1bf78170e23a93b417aac830194bf2cf581fd0facd947461b5ecc2b0110e1796",
+  "fingerprint": "sha256:50a54d090dd6f6d74ecea8b11eb1e27e7ed414faa5c2b2fcc4c702cc8e0983c0",
   "executables": [
     {
       "profile_id": "qwen3-embedding-ctx1024-in480",

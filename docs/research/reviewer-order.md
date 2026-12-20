@@ -1,6 +1,6 @@
 # Evidence reviewer order, 2026-12-19
 
-The [CLI default and next benchmark](no-switch.md) use `qwen_all_check`.
+The [previous preset](no-switch.md) used `qwen_all_check`. The [current CLI](intern-gate.md) uses `intern_all_check`.
 
 ## Findings
 

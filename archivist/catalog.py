@@ -560,7 +560,7 @@ def _extraction_filter(
 def is_preset(catalog: Catalog) -> bool:
     """In validated metadata. Out exact shipped identity to isolate fixed selection from ranking."""
     return hashlib.sha256(catalog.model_dump_json().encode()).hexdigest() == (
-        "2ee2292022a54bc0a9e2062b72eb9b1e3ac6adfeee50404abeb26c3813ac2720"
+        "ae6aaaf5255dffc1004af34eb243afc9c33b27c3412d484582e48cb9f3964ed3"
     )
 
 

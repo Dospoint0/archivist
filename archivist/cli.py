@@ -321,7 +321,7 @@ def probe(
         group = selection.ask
         if pinned:
             typer.echo(f"- CPU: {group.embedding_profile_id}, {group.reranker_profile_id}, TinyRoBERTa, DeBERTa")
-            typer.echo(f"- GPU: {group.answer_profile_id} (qwen_all_check)")
+            typer.echo(f"- GPU: Intern-Decision-4B, {group.answer_profile_id} on disagreement (intern_all_check)")
             return
         typer.echo(
             f"- ask: embedding {group.embedding_profile_id}, reranker {group.reranker_profile_id}, "

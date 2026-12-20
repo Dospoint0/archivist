@@ -196,7 +196,7 @@ def _bound_profiles(catalog: Catalog, selection: Selection) -> tuple[_BoundProfi
     releases = _RELEASES
     if is_preset(catalog):
         pinned = _ReleaseEvidence.model_validate_json(resources("archivist").joinpath("_release.json").read_bytes())
-        if pinned.fingerprint != "sha256:1bf78170e23a93b417aac830194bf2cf581fd0facd947461b5ecc2b0110e1796":
+        if pinned.fingerprint != "sha256:50a54d090dd6f6d74ecea8b11eb1e27e7ed414faa5c2b2fcc4c702cc8e0983c0":
             raise ModelRuntimeError("unexpected preset execution fingerprint")
         releases = (pinned,)
     release = next((
@@ -361,7 +361,8 @@ class _SpeechHandle:
 
 
 class _ReleaseBackend:
-    def __init__(self, resolved: _Resolved) -> None:
+    def __init__(self, resolved: _Resolved, files: tuple[VerifiedArtifact, ...]) -> None:
+        self._intern = tuple(f for f in files if f.artifact.path.startswith("intern/")) if is_preset(resolved.catalog) else ()
         self._profiles = {item.profile.id: item for item in resolved.profiles}
         self._gpu_uuid = resolved.selection.gpu_uuid
         settings: dict[str, dict[str, LlamaProfileSettings]] = {}
@@ -379,7 +380,27 @@ class _ReleaseBackend:
             raise ModelRuntimeError(f"unapproved runtime inputs for {profile.id!r}")
         execution = bound.executable.execution
         if isinstance(execution, _LlamaExecution):
-            return self._llama[profile.runtime_id].load(profile, files, gpu_uuid)
+            backend = self._llama[profile.runtime_id]
+            if self._intern and profile.id == "qwen35-4b":
+                from archivist.evidence import ReviewHandle
+
+                weight, = (f for f in self._intern if f.artifact.path.endswith(".gguf"))
+                assets = tuple(f for f in self._intern if f is not weight)
+                path = weight.artifact.path
+                intern = profile.model_copy(update={"artifact_paths": (path,)})
+                settings = execution.settings.model_copy(update={"model_path": path})
+                decision = LlamaCppBackend(profile.runtime_id, {profile.id: settings})
+
+                def load(loader, target, inputs):
+                    # After releasing the previous GPU model, check fit again before each swap.
+                    device = next((g for g in probe_hardware().gpus if g.uuid == gpu_uuid), None)
+                    if device is None or device.free_vram_bytes < 4_000_000_000:
+                        raise ModelRuntimeError("insufficient GPU memory for reviewer")
+                    return loader.load(target, inputs, gpu_uuid)
+
+                return ReviewHandle(profile, lambda: load(decision, intern, (weight,)),
+                                    lambda: load(backend, profile, files), assets)
+            return backend.load(profile, files, gpu_uuid)
         return self._load_speech(profile, execution, files, gpu_uuid)
 
     @staticmethod
@@ -432,7 +453,7 @@ class _ReleaseBackend:
 class _ReleaseRuntimeManager(RuntimeManager):
     def __init__(self, resolved: _Resolved, files: tuple[VerifiedArtifact, ...]) -> None:
         self._release = resolved
-        super().__init__(resolved.catalog, resolved.selection, _ReleaseBackend(resolved), files)
+        super().__init__(resolved.catalog, resolved.selection, _ReleaseBackend(resolved, files), files)
 
     def _load(self, key: tuple[str, ...], group: tuple[tuple[Profile, tuple[Role, ...]], ...]) -> None:
         # RuntimeManager has torn down incompatible residents under its exclusive

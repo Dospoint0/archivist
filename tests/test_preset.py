@@ -23,7 +23,9 @@ def test_complete_preset_and_admission(tmp_path, monkeypatch):
     monkeypatch.delenv("ARCHIVIST_MODELS_DIR", raising=False)
     monkeypatch.setattr(model_assembly, "probe_hardware", _hardware)
     resolved = model_assembly._resolve(tmp_path, None)
-    assert len(resolved.artifacts) == 20
+    assert len(resolved.artifacts) == 25
+    assert sum(a.path.startswith("intern/") for a in resolved.artifacts) == 5
+    assert sum(a.size_bytes for a in resolved.artifacts) == 10_000_972_490
     assert sum(a.path.startswith("readers/") for a in resolved.artifacts) == 10
     assert resolved.ask_peak == CAP
     assert resolved.selection.ask.answer_profile_id == "qwen35-4b"
@@ -47,7 +49,7 @@ def test_matches_benchmark_route(monkeypatch, tiny, primary, ids, yes):
     readers = dict(tiny=tiny, deberta=primary, mini=0)
     checks = {model: {1: yes, 2: yes} for model in ("qwen", "jev", "intern")}
     target, calls = next((n, seq) for name, n, seq in routes(readers, dict(tiny=ids, deberta=[]), checks)
-                         if name == "qwen_all_check")
+                         if name == "intern_all_check")
     seen = []
 
     def wide(llama, question, texts, hint):
@@ -55,13 +57,17 @@ def test_matches_benchmark_route(monkeypatch, tiny, primary, ids, yes):
         seen.append(("qwen", 0))
         return ids
 
-    def decide(llama, prompt):
-        seen.append(("qwen", int(prompt.splitlines()[1])))
-        return int(yes)
+    class Review:
+        @contextmanager
+        def wide(self):
+            yield None
+
+        def margin(self, state):
+            seen.append(("intern", int(state.splitlines()[1])))
+            return int(yes)
 
     monkeypatch.setattr(evidence, "_shortlist", wide)
-    monkeypatch.setattr(evidence, "_margin", decide)
-    assert evidence._choose(None, "?", ("1", "2"), (tiny, "hint"), primary) == target
+    assert evidence._choose(Review(), "?", ("1", "2"), (tiny, "hint"), primary) == target
     assert seen == calls
 
 
@@ -105,3 +111,80 @@ def test_excerpt_source_copy_and_partial(tmp_path, monkeypatch):
     assert answer.summary == answer.claims[0].quote == answer.claims[0].text == seen[0]
     assert _render(answer).count(seen[0]) == 1
     assert engine.ask(root, "missing").status == "not_found"
+
+
+@pytest.mark.parametrize("failure", ["none", "load", "review", "close"])
+def test_exclusive_swap(failure):
+    from types import SimpleNamespace
+    from archivist.runtime import ModelRuntimeError
+
+    events = []
+
+    class Handle:
+        def __init__(self, name):
+            events.append(name)
+            self.llama = name
+            if name == "wide" and failure == "load":
+                raise ValueError("load")
+
+        def close(self):
+            events.append("close " + self.llama)
+            if self.llama == "wide" and failure == "close":
+                raise ValueError("close")
+
+    profile = SimpleNamespace(id="answer", roles=())
+    review = evidence.ReviewHandle(profile, lambda: Handle("intern"), lambda: Handle("wide"), ())
+
+    def call():
+        with review.wide() as llama:
+            assert llama == "wide"
+            if failure == "review":
+                raise ValueError("review")
+
+    if failure == "none":
+        call()
+    else:
+        with pytest.raises(ValueError, match=failure):
+            call()
+    expected = ["intern", "close intern", "wide"]
+    if failure != "load":
+        expected.append("close wide")
+    if failure == "close":
+        with pytest.raises(ModelRuntimeError):
+            review.close()
+    else:
+        review.close()
+        expected.extend(["intern", "close intern"])
+    assert events == expected
+    with pytest.raises(ModelRuntimeError):
+        call()
+
+
+@pytest.mark.parametrize("marker", ["<decision>", "<|im_start|>"])
+def test_reserved_input(marker):
+    selector = evidence.EvidenceSelector(())
+    assert selector.select(None, marker, ("note",)) == 0
+    assert selector.select(None, "?", (marker,)) == 0
+
+
+def test_transient_intern_restore_can_retry():
+    from types import SimpleNamespace
+    from archivist.runtime import ModelRuntimeError
+
+    attempts = []
+
+    def load():
+        attempts.append(1)
+        if len(attempts) == 2:
+            raise ModelRuntimeError("transient")
+        return SimpleNamespace(close=lambda: None)
+
+    review = evidence.ReviewHandle(SimpleNamespace(id="answer", roles=()), load,
+                                   lambda: SimpleNamespace(llama="wide", close=lambda: None), ())
+    with pytest.raises(ModelRuntimeError, match="transient"):
+        with review.wide():
+            pass
+    with review.wide() as llama:
+        assert llama == "wide"
+    review.close()
+    assert len(attempts) == 4
