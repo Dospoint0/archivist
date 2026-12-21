@@ -1,12 +1,18 @@
 # Progress
 
-## 2026-12-19 default
+## 2026-12-20 Intern passage review
 
-The [fixed CPU retrieval and single-GPU reviewer](docs/research/no-switch.md)
-supersedes the historical empty release catalog and draft-first CLI notes below.
-Setup verifies all 20 files. Text sync, repeated questions, an abstention and
-mixed-media adapter loading passed locally. Full complex-answer scoring remains
-the next research run. Historical module results follow.
+The [release preset and measured swap costs](docs/research/intern-gate.md)
+supersede the resident Qwen baseline. Setup verifies 25 files. Isolated sync,
+repeated questions, abstention and two swaps passed at a measured peak of
+3,606,970,368 bytes. Public tests passed 1,302/1,302. Hidden tests passed
+2,133 with one skipped and no failures.
+
+The [338 complex trials](docs/research/complex-v1.md) were recovered from
+ignored local files and scored. The CLI still returns excerpts. The next
+research priority is missing premises and deterministic arithmetic. See
+the [comparison audit](docs/research/tool-audit.md) for acceptance checks.
+The table below records historical module results.
 
 | Module | Status | Implementer | Attempts | Notes |
 | --- | --- | --- | --- | --- |

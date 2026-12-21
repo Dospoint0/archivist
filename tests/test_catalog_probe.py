@@ -79,7 +79,7 @@ def test_packaged_catalog_does_not_claim_evidence(tmp_path, monkeypatch):
     catalog = load_catalog()
     assert catalog.benchmarks == ()
     assert len(catalog.profiles) == len(catalog.models) == 6
-    assert catalog.policy.answer_suite_id == "qwen_all_check"
+    assert catalog.policy.answer_suite_id == "intern_all_check"
 
 
 @pytest.mark.parametrize("changes", [

@@ -49,12 +49,12 @@ def citations(response, rows, refs):
     return evaluate(ids, rows, refs)
 
 
-def checked_gate(directory):
+def checked_gate(directory, method="qwen_all_check"):
     """In frozen reviewer traces. Out unique scaled decisions, excluding original questions."""
     gate = {}
     with (directory / "final-traces.jsonl").open() as stream:
         for row in map(json.loads, stream):
-            if row["method"] != "qwen_all_check" or row["split"] == "original":
+            if row["method"] != method or row["split"] == "original":
                 continue
             key = row["trial"], row["key"], row["question"]
             if key in gate:

@@ -122,7 +122,15 @@ def test_checked_gate(tmp_path):
                        {"trial": 500, "number": 2, "invalid": False}):
             print(json.dumps(row | change), file=stream)
     assert score.checked_gate(tmp_path) == {(100, "a", "?"): (0, True), (500, "a", "?"): (2, False)}
+    assert score.checked_gate(tmp_path, "qwen_narrow_first") == {(100, "a", "?"): (0, True)}
     with path.open("a") as stream:
         print(json.dumps(row), file=stream)
     with pytest.raises(ValueError, match="duplicate"):
         score.checked_gate(tmp_path)
+
+
+def test_reviewed_labels_reject_changed_export():
+    from scripts.report_complex import reviewed
+
+    with pytest.raises(ValueError, match="review it"):
+        list(reviewed(b"{}\n"))

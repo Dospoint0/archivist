@@ -1,18 +1,91 @@
-"""Direct evidence selection with CPU readers and a single borrowed Qwen handle.
+"""Direct evidence selection with CPU readers and sequential GPU reviewers.
 
-Index: _load_reader, _proposal, _shortlist, _margin, _choose, EvidenceSelector.
+Index: ReviewHandle, _load_reader, _proposal, _shortlist, _choose, EvidenceSelector.
 """
 from __future__ import annotations
 
 import math
 import re
-import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
 
-from archivist.runtime import VerifiedArtifact, _revalidate
+from archivist.intern_decision import InternScorer
+from archivist.runtime import ModelRuntimeError, VerifiedArtifact, _FatalCleanupError, _revalidate
+
+
+class ReviewHandle:
+    """Hold only Intern between calls. RuntimeManager serializes the entire borrow."""
+
+    def __init__(self, profile, load_intern, load_qwen, assets):
+        self.profile_id = profile.id
+        self.roles = tuple(item.role for item in profile.roles)
+        self._intern = load_intern
+        self._qwen = load_qwen
+        self._assets = assets
+        self._failed = False
+        self._closed = False
+        self._resident = None
+        self._scorer = None
+        self._ensure_intern()
+
+    def _ensure_intern(self):
+        """Retry a transient restoration failure on the next borrow, never after failed cleanup."""
+        if self._closed or self._failed:
+            raise ModelRuntimeError("review handle unavailable")
+        if self._resident is None:
+            try:
+                self._resident = self._intern()
+            except _FatalCleanupError:
+                self._failed = True
+                raise
+
+    def _release(self):
+        self._scorer = None
+        resident, self._resident = self._resident, None
+        if resident is not None:
+            try:
+                resident.close()
+            except BaseException:
+                self._failed = True
+                raise
+
+    def close(self):
+        self._closed = True
+        self._release()
+        if self._failed:
+            raise ModelRuntimeError("reviewer cleanup failed, GPU state uncertain")
+
+    @contextmanager
+    def wide(self):
+        """Always restore Intern after a wide call, unless cleanup failed."""
+        self._ensure_intern()
+        self._release()
+        try:
+            self._resident = self._qwen()
+            yield self._resident.llama
+        except _FatalCleanupError:
+            self._failed = True
+            raise
+        finally:
+            self._release()
+            if not self._failed:
+                self._ensure_intern()
+
+    def margin(self, state):
+        """Read the prompt as data and pin descriptors through local tokenizer loading."""
+        self._ensure_intern()
+        if self._scorer is None:
+            with TemporaryDirectory() as folder, ExitStack() as stack:
+                for file in self._assets:
+                    _, fd, _ = stack.enter_context(_revalidate(file))
+                    (Path(folder) / file.local_path.name).symlink_to(f"/proc/self/fd/{fd}")
+                self._scorer = InternScorer(self._resident.llama, Path(folder))
+        return self._scorer.decide(state, SUPPORT)["margin"]
+
+
+SUPPORT = ("Does the note directly support an answer to the requested detail for the exact "
+           "event or subject? A related topic is insufficient.")
 
 
 def _load_reader(files: tuple[VerifiedArtifact, ...], name: str):
@@ -83,45 +156,19 @@ def _shortlist(llama, question, texts, hint):
     return ids if max(ids) <= len(texts) and len(ids) == len(set(ids)) else []
 
 
-def _margin(llama, instruction: str) -> float:
-    """In binary prompt. Out 1 minus 0 logit. Reset context and reject tokenizer or score drift."""
-    from llama_cpp import llama_get_logits_ith
-
-    prompt = (f"<|im_start|>user\n{instruction}<|im_end|>\n"
-              "<|im_start|>assistant\n<think>\n\n</think>\n\n").encode()
-    tokens = llama.tokenize(prompt, special=True)
-    if len(tokens) > 3584:
-        raise ValueError("support check exceeds input budget")
-    for digit, token in [(b"0", 15), (b"1", 16)]:
-        if (llama.tokenize(prompt + digit, special=True) != tokens + [token]
-                or llama.detokenize([token]) != digit):
-            raise ValueError("unexpected Qwen option token")
-    llama.reset()
-    try:
-        llama.eval(tokens)
-        scores = llama_get_logits_ith(llama.ctx, -1)
-        margin = float(scores[16]) - float(scores[15])
-        if not math.isfinite(margin):
-            raise ValueError("invalid next-token logits")
-        return margin
-    finally:
-        llama.reset()
-
-
-def _choose(llama, question, texts, tiny, primary):
-    """In reader proposals. Out checked passage ID or zero using the measured qwen_all_check order."""
+def _choose(review, question, texts, tiny, primary):
+    """In reader proposals. Out checked passage ID or zero using the measured intern_all_check order."""
     number, phrase = tiny
     if not number or not primary:
         return 0
     if number != primary:
-        ids = _shortlist(llama, question, texts, f"[{number}] {phrase}")
+        with review.wide() as llama:
+            ids = _shortlist(llama, question, texts, f"[{number}] {phrase}")
         number = next((n for n in (primary, number) if n in ids), 0)
         if not number:
             return 0
-    prompt = (f"Notes:\n{texts[number - 1]}\nUser question: {question}\n"
-              "Does the note directly support an answer to the requested detail for the exact "
-              "event or subject? A related topic is insufficient. Respond only 1 for yes or 0 for no.")
-    return number if _margin(llama, prompt) > 0 else 0
+    state = f"Notes:\n{texts[number - 1]}\nUser question: {question}"
+    return number if review.margin(state) > 0 else 0
 
 
 class EvidenceSelector:
@@ -129,13 +176,12 @@ class EvidenceSelector:
         """In pinned artifacts. Keep CPU models lazy so sync never opens them."""
         self.files = files
         self.readers = None
-        self.checked = None
 
-    def select(self, llama: Any, question: str, texts: tuple[str, ...]) -> int:
-        """In borrowed Qwen and indexed text. Out passage ID or zero, guarding control tokens."""
+    def select(self, review: ReviewHandle, question: str, texts: tuple[str, ...]) -> int:
+        """In borrowed reviewers and indexed text. Out passage ID or zero, guarding control tokens."""
         import torch
 
-        if not texts or any("<|" in text for text in (question, *texts)):
+        if not texts or any("<|" in text or "<decision>" in text for text in (question, *texts)):
             return 0
         if self.readers is None:
             self.readers = tuple(_load_reader(self.files, name) for name in (
@@ -150,8 +196,4 @@ class EvidenceSelector:
             torch.set_num_threads(previous)
         if not tiny[0] or not primary[0]:
             return 0
-        if self.checked is None or self.checked() is not llama:
-            if not _margin(llama, "Return only 0") < 0 < _margin(llama, "Return only 1"):
-                raise ValueError("failed Qwen binary direction controls")
-            self.checked = weakref.ref(llama)
-        return _choose(llama, question, texts, tiny, primary[0])
+        return _choose(review, question, texts, tiny, primary[0])

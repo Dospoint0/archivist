@@ -105,7 +105,7 @@ class AskModels:
 
     embedding: EmbeddingProfile
     ranker: Ranker
-    answer: AnswerModel
+    answer: AnswerModel | None
     support_check: Callable[[Claim, str], bool] | None = None  # D77-qualified group only
     select: Callable[[str, tuple[str, ...]], int] | None = None
 
@@ -697,6 +697,8 @@ class Engine:
                         return Answer(summary="", claims=(), status="not_found", closest_note=found.closest_note)
                     return Answer(summary=held[0].text, claims=tuple(held),
                                   status="verified" if all(selected) else "partial")
+                if group.answer is None:
+                    raise ArchivistError("missing answer model or evidence selector")
                 check = group.support_check if group.support_check is not None else extractive_check
                 extractive = group.support_check is None
                 attempt = draft_attempt(question, found.passages, group.answer, extractive=extractive)

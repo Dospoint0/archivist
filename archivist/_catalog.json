@@ -111,6 +111,36 @@
           "url": "https://huggingface.co/deepset/deberta-v3-base-squad2/resolve/eea39c60cc305c2e4a9504f5ff117294bebb42db/tokenizer_config.json",
           "size_bytes": 379,
           "sha256": "sha256:b4a034b657a1dbbc871d283ece7418b5f48a673259fd0ad56145e752f3059b1d"
+        },
+        {
+          "path": "intern/Intern-Decision-4B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/yeaay/Intern-Decision-4B-GGUF/resolve/096d322bdcad37bd69f7db54bedb8bd6671449bf/Intern-Decision-4B-Q4_K_M.gguf",
+          "size_bytes": 2708804416,
+          "sha256": "sha256:3c3be9bd66008743fc24a763f28e2de51fb2417d2e4406ae59a3015ec7eaeaab"
+        },
+        {
+          "path": "intern/chat_template.jinja",
+          "url": "https://huggingface.co/internlm/Intern-Decision-4B/resolve/38c9dafbbef52dd04bae943c0c6ac918419adfd5/chat_template.jinja",
+          "size_bytes": 7756,
+          "sha256": "sha256:a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
+        },
+        {
+          "path": "intern/inference.py",
+          "url": "https://huggingface.co/internlm/Intern-Decision-4B/resolve/38c9dafbbef52dd04bae943c0c6ac918419adfd5/inference.py",
+          "size_bytes": 16256,
+          "sha256": "sha256:c904e2c67ca0775621a22375ee373d2ba30b52117cda870c6c9ef74143b29863"
+        },
+        {
+          "path": "intern/tokenizer.json",
+          "url": "https://huggingface.co/internlm/Intern-Decision-4B/resolve/38c9dafbbef52dd04bae943c0c6ac918419adfd5/tokenizer.json",
+          "size_bytes": 19989530,
+          "sha256": "sha256:94a639c4b33b192cc5a22cd3d7f0aaf6d97efa9577957a0382b55292ca4f0f00"
+        },
+        {
+          "path": "intern/tokenizer_config.json",
+          "url": "https://huggingface.co/internlm/Intern-Decision-4B/resolve/38c9dafbbef52dd04bae943c0c6ac918419adfd5/tokenizer_config.json",
+          "size_bytes": 7291,
+          "sha256": "sha256:f26d55ed6da1fc0de69fbaefae7b855f762e36d0052c05f4fdec312f72a22ae1"
         }
       ]
     },
@@ -338,7 +368,7 @@
   "benchmarks": [],
   "policy": {
     "solo_suite_ids": [],
-    "answer_suite_id": "qwen_all_check",
+    "answer_suite_id": "intern_all_check",
     "solo_metrics": [],
     "answer_metric": {
       "metric_id": "unconfigured",

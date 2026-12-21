@@ -1,4 +1,6 @@
-# Direct evidence default and complex-answer handoff
+# Historical Qwen preset and frozen replay instructions
+
+The [Intern preset](intern-gate.md) supersedes this configuration. The [completed replay](complex-v1.md) covers all 338 local outputs. The instructions below preserve the original Qwen baseline.
 
 As of 2026-12-19 the default for `archivist ask` and `chat` is **qwen_all_check**. The returned text comes from the published index. Qwen chooses evidence and checks relevance. Complex answer generation is a separate experiment awaiting its first run with this gate.
 
@@ -19,7 +21,7 @@ As of 2026-12-19 the default for `archivist ask` and `chat` is **qwen_all_check*
 * Full sync loads faster-whisper small FP16, Qwen3.5 0.8B Q8 with F16 projector for images and scans at 150 dpi, and Qwen3.5 2B Q4_K_M for extraction and summaries in separate ingest batches. No swapping during an ask. GPU and build checks still apply. The installed builds were checked on Linux x86-64, Python 3.12 and CUDA 12.4 llama.cpp. A changed build can fail verification.
 * On the RTX 4070 Laptop, a monitored smoke run loaded the ingest adapters and then the default query group. Repeated retrieval, one absent detail and a separate wide review peaked at 3,604,873,216 attributable bytes. A separate ask-only run took 12.73 s for the first question after file verification and 0.57 and 0.43 s for the next two. A fresh process also verifies the store. These timings cover a single synthetic note. Adapter loading checks neither transcription quality nor OCR accuracy. No full scaled run of the integrated CLI has been scored.
 
-## Next chat — run the complex-answer benchmark
+## Reconstruct the complex-answer benchmark
 
 Use the existing checkout and ignored scratch files. Keep the GPU idle. Start from the repository root. The [scaled fixtures](bench-gguf-results.md#scaled-note-fixtures-2026-12-19), [paired replays](reader-comparison.md#local-reproduction) and [review decisions](reviewer-order.md#reproduce) describe reconstruction on a fresh machine. Do not overwrite the original traces.
 
